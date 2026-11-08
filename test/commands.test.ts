@@ -1,0 +1,742 @@
+import { execFileSync } from "node:child_process";
+import { createSocket } from "node:dgram";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  assertPortsFree,
+  down,
+  ls,
+  servicesToStart,
+  servicesWithHealthcheck,
+  SlotsError,
+  start,
+  stop,
+  up,
+  watch,
+  type CommandContext,
+} from "../src/commands.ts";
+import { loadConfig } from "../src/config.ts";
+
+// Error paths that fail before any container is started.
+let dir: string;
+
+function context(extraYaml = ""): CommandContext {
+  const file = path.join(dir, "slots.yaml");
+  writeFileSync(
+    file,
+    `name: unit
+slotsDir: ${path.join(dir, "slots").replaceAll("\\", "/")}
+repos:
+  - name: api
+    path: ./api
+  - name: web
+    path: ./web
+${extraYaml}`,
+  );
+  return { config: loadConfig(file) };
+}
+
+beforeEach(() => {
+  dir = mkdtempSync(path.join(tmpdir(), "slots-commands-"));
+  mkdirSync(path.join(dir, "api"));
+  mkdirSync(path.join(dir, "web"));
+  writeFileSync(path.join(dir, "docker-compose.yml"), "services: {}\n");
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("up", () => {
+  it("rejects an unknown service name before creating the slot", async () => {
+    writeFileSync(
+      path.join(dir, "docker-compose.yml"),
+      "services:\n  web:\n    image: busybox\n  db:\n    image: busybox\n",
+    );
+    await expect(up(context(), 1, { branch: "b", services: ["web", "nope"] })).rejects.toThrow(
+      "unknown service 'nope' (services: db, web)",
+    );
+    expect(existsSync(slotFolder())).toBe(false);
+  });
+
+  it("refuses a compose file that shares state, listing every problem, before creating the slot", async () => {
+    writeFileSync(
+      path.join(dir, "docker-compose.yml"),
+      "services:\n  web:\n    image: busybox\n    network_mode: host\n  db:\n    image: busybox\n    networks: [corp]\nnetworks:\n  corp:\n    external: true\n",
+    );
+    const check = up(context(), 1, { branch: "b" });
+    await expect(check).rejects.toThrow(SlotsError);
+    await expect(check).rejects.toThrow("service 'web': network_mode: host");
+    await expect(check).rejects.toThrow("network 'corp' is external");
+    expect(existsSync(slotFolder())).toBe(false);
+  });
+
+  it.each([0, 4, 1.5, Number.NaN])("rejects slot %s outside 1..maxSlots", async (slot) => {
+    await expect(up(context(), slot, { branch: "feature/x" })).rejects.toThrow(/between 1 and 3/);
+  });
+
+  it.each(["a..b", "-x", "with space", "end.lock", ""])(
+    "rejects branch name '%s'",
+    async (branch) => {
+      await expect(up(context(), 1, { branch })).rejects.toThrow(/not a valid branch name/);
+    },
+  );
+});
+
+// a real Git checkout outside the slot folder, like a worktree made by the developer
+function makeCheckout(name: string): string {
+  const folder = path.join(dir, name);
+  mkdirSync(folder);
+  execFileSync("git", ["init", "-b", "main"], { cwd: folder, stdio: "ignore" });
+  execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "i",
+    ],
+    { cwd: folder, stdio: "ignore" },
+  );
+  return realpathSync.native(folder);
+}
+
+const slotFolder = () => path.join(dir, "slots", "unit", "1");
+
+function writeState(repos: object): void {
+  mkdirSync(slotFolder(), { recursive: true });
+  writeFileSync(path.join(slotFolder(), "slot.json"), JSON.stringify({ repos }));
+}
+
+describe("up with --worktree", () => {
+  const upWith = (worktrees: string[], branch?: string) => up(context(), 1, { worktrees, branch });
+
+  it("rejects a repo name that slots.yaml does not have", async () => {
+    await expect(upWith(["db=" + dir], "b")).rejects.toThrow(
+      /unknown repo 'db' \(repos in slots.yaml: api, web\)/,
+    );
+  });
+
+  it("rejects the same repo twice", async () => {
+    const checkout = makeCheckout("wt");
+    await expect(upWith([`api=${checkout}`, `api=${checkout}`], "b")).rejects.toThrow(
+      /repo 'api' is given more than once/,
+    );
+  });
+
+  it("rejects a path that does not exist", async () => {
+    await expect(upWith([`api=${path.join(dir, "nope")}`], "b")).rejects.toThrow(
+      /folder not found/,
+    );
+  });
+
+  it("rejects a path that is a file", async () => {
+    writeFileSync(path.join(dir, "file.txt"), "x");
+    await expect(upWith([`api=${path.join(dir, "file.txt")}`], "b")).rejects.toThrow(
+      /folder not found/,
+    );
+  });
+
+  it("rejects a folder that is not a Git checkout", async () => {
+    mkdirSync(path.join(dir, "plain"));
+    await expect(upWith([`api=${path.join(dir, "plain")}`], "b")).rejects.toThrow(
+      /not the top folder of a Git checkout/,
+    );
+  });
+
+  it("rejects a subfolder of a Git checkout", async () => {
+    const checkout = makeCheckout("wt");
+    mkdirSync(path.join(checkout, "sub"));
+    await expect(upWith([`api=${path.join(checkout, "sub")}`], "b")).rejects.toThrow(
+      /not the top folder of a Git checkout/,
+    );
+  });
+
+  it.each(["api", "api=", "=somewhere"])("rejects the malformed value '%s'", async (spec) => {
+    await expect(upWith([spec], "b")).rejects.toThrow(/must look like <repo>=<path>/);
+  });
+
+  it("needs --branch for the repos that are cloned, and names them", async () => {
+    const checkout = makeCheckout("wt");
+    await expect(upWith([`api=${checkout}`])).rejects.toThrow(
+      /needs --branch <name> to clone: web/,
+    );
+  });
+
+  it("refuses a slot whose repo was a clone when it is now a worktree", async () => {
+    const checkout = makeCheckout("wt");
+    writeState({ api: { branch: "b" }, web: { branch: "b" } });
+    await expect(upWith([`api=${checkout}`], "b")).rejects.toThrow(
+      /repo 'api' of slot 1 uses a clone, not worktree .*Run 'slots down 1' first/,
+    );
+  });
+
+  it("refuses a slot whose repo used another worktree", async () => {
+    const checkout = makeCheckout("wt");
+    writeState({ api: { worktree: path.join(dir, "other") }, web: { branch: "b" } });
+    await expect(upWith([`api=${checkout}`], "b")).rejects.toThrow(/Run 'slots down 1' first/);
+  });
+
+  it("refuses a slot whose worktree repo is now a clone", async () => {
+    writeState({ api: { worktree: path.join(dir, "other") }, web: { branch: "b" } });
+    await expect(up(context(), 1, { branch: "b" })).rejects.toThrow(
+      /repo 'api' of slot 1 uses worktree .*, not a clone/,
+    );
+  });
+
+  it("treats a slot folder without slot.json that holds a clone as clone mode", async () => {
+    const checkout = makeCheckout("wt");
+    mkdirSync(path.join(slotFolder(), "api", ".git"), { recursive: true });
+    await expect(upWith([`api=${checkout}`], "b")).rejects.toThrow(/Run 'slots down 1' first/);
+  });
+
+  it("refuses an unreadable slot.json", async () => {
+    mkdirSync(slotFolder(), { recursive: true });
+    writeFileSync(path.join(slotFolder(), "slot.json"), "{not json");
+    await expect(up(context(), 1, { branch: "b" })).rejects.toThrow(/slot\.json is unreadable/);
+  });
+});
+
+describe("down", () => {
+  it("rejects a slot outside 1..maxSlots", async () => {
+    await expect(down(context(), 9, false)).rejects.toThrow(SlotsError);
+  });
+
+  it("stops before removing anything when an onDown hook fails", async () => {
+    const ctx = context("hooks:\n  onDown: ['exit 1']\n");
+    const slotRoot = path.join(dir, "slots", "unit", "1");
+    mkdirSync(slotRoot, { recursive: true });
+    writeFileSync(path.join(slotRoot, "keep.txt"), "x");
+
+    await expect(down(ctx, 1, false)).rejects.toThrow(/exit 1/);
+
+    expect(existsSync(path.join(slotRoot, "keep.txt"))).toBe(true);
+  });
+});
+
+describe("down with work in a clone", () => {
+  const clone = () => path.join(dir, "slots", "unit", "1", "api");
+
+  function git(...args: string[]): void {
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+      cwd: clone(),
+      stdio: "ignore",
+    });
+  }
+
+  // a clone whose only commit is already known to the remote
+  function pushedClone(): void {
+    mkdirSync(clone(), { recursive: true });
+    git("init", "-b", "main");
+    git("commit", "--allow-empty", "-m", "initial");
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+  }
+
+  it("refuses to remove a clone with uncommitted changes, and --force removes it", async () => {
+    const ctx = context();
+    pushedClone();
+    writeFileSync(path.join(clone(), "draft.txt"), "x");
+
+    await expect(down(ctx, 1, false)).rejects.toThrow(/api: uncommitted changes/);
+    expect(existsSync(path.join(clone(), "draft.txt"))).toBe(true);
+
+    await down(ctx, 1, true);
+    expect(existsSync(clone())).toBe(false);
+  });
+
+  it("refuses to remove a clone with commits that no remote branch contains", async () => {
+    const ctx = context();
+    pushedClone();
+    git("commit", "--allow-empty", "-m", "local work");
+
+    await expect(down(ctx, 1, false)).rejects.toThrow(/api: 1 commit\(s\) not pushed/);
+    expect(existsSync(clone())).toBe(true);
+  });
+
+  it("does not block on a clean clone whose commits are on the remote", async () => {
+    const ctx = context();
+    pushedClone();
+
+    await down(ctx, 1, false);
+    expect(existsSync(clone())).toBe(false);
+  });
+});
+
+describe("down with a worktree", () => {
+  it("keeps the worktree and its uncommitted files, and skips the dirty check", async () => {
+    const checkout = makeCheckout("wt");
+    writeFileSync(path.join(checkout, "draft.txt"), "uncommitted");
+    writeState({ api: { worktree: checkout }, web: { branch: "b" } });
+
+    await down(context(), 1, false);
+
+    expect(readFileSync(path.join(checkout, "draft.txt"), "utf8")).toBe("uncommitted");
+    expect(existsSync(slotFolder())).toBe(false);
+  });
+
+  it("checks a dirty clone in the slot folder even when slot.json calls the repo a worktree", async () => {
+    const checkout = makeCheckout("wt");
+    const clone = path.join(slotFolder(), "api");
+    mkdirSync(clone, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: clone, stdio: "ignore" });
+    writeFileSync(path.join(clone, "draft.txt"), "x");
+    writeState({ api: { worktree: checkout } });
+
+    await expect(down(context(), 1, false)).rejects.toThrow(/api: uncommitted changes/);
+    expect(existsSync(path.join(clone, "draft.txt"))).toBe(true);
+  });
+
+  it("refuses a worktree inside the slot folder, even with --force", async () => {
+    const inside = path.join(slotFolder(), "api");
+    mkdirSync(inside, { recursive: true });
+    writeState({ api: { worktree: inside } });
+
+    await expect(down(context(), 1, true)).rejects.toThrow(/inside the slot folder/);
+    expect(existsSync(inside)).toBe(true);
+  });
+
+  it("refuses a worktree whose folder name only starts with two dots, even with --force", async () => {
+    const inside = path.join(slotFolder(), "..api");
+    mkdirSync(inside, { recursive: true });
+    writeState({ api: { worktree: inside } });
+
+    await expect(down(context(), 1, true)).rejects.toThrow(/inside the slot folder/);
+    expect(existsSync(inside)).toBe(true);
+  });
+
+  it("refuses an unreadable slot.json without --force and points to --force", async () => {
+    mkdirSync(slotFolder(), { recursive: true });
+    writeFileSync(path.join(slotFolder(), "slot.json"), "[]");
+    await expect(down(context(), 1, false)).rejects.toThrow(
+      /slot\.json is unreadable.*slots down 1 --force/,
+    );
+    expect(existsSync(slotFolder())).toBe(true);
+  });
+
+  it("with --force and an unreadable slot.json, warns and removes the slot folder only", async () => {
+    const checkout = makeCheckout("wt");
+    mkdirSync(path.join(slotFolder(), "api"), { recursive: true });
+    writeFileSync(path.join(slotFolder(), "api", "draft.txt"), "x");
+    writeFileSync(path.join(slotFolder(), "slot.json"), "{not json");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await down(context(), 1, true);
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("slot.json is unreadable"));
+    expect(existsSync(slotFolder())).toBe(false);
+    expect(existsSync(checkout)).toBe(true);
+  });
+});
+
+describe("ls with a worktree", () => {
+  it("shows the worktree path and its branch, and 'detached' without one", async () => {
+    const checkout = makeCheckout("wt");
+    execFileSync("git", ["checkout", "-b", "task"], { cwd: checkout, stdio: "ignore" });
+    const detached = makeCheckout("wt2");
+    execFileSync("git", ["checkout", "--detach"], { cwd: detached, stdio: "ignore" });
+    writeState({ api: { worktree: checkout }, web: { worktree: detached } });
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
+
+    await ls(context());
+
+    expect(lines).toContain(`  api: worktree ${checkout} (task)`);
+    expect(lines).toContain(`  web: worktree ${detached} ((detached))`);
+  });
+});
+
+describe("ls", () => {
+  it("says 'missing' for a repo folder that does not exist and shows detached HEADs", async () => {
+    const ctx = context();
+    const slotRoot = path.join(dir, "slots", "unit", "1");
+    mkdirSync(path.join(slotRoot, "web", ".git"), { recursive: true });
+    writeFileSync(path.join(slotRoot, "web", ".git", "HEAD"), "0123456789abcdef\n");
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
+
+    await ls(ctx);
+
+    expect(lines).toContain(`  api: missing  ${path.join(slotRoot, "api")}`);
+    expect(lines).toContain(`  web: (detached)  ${path.join(slotRoot, "web")}`);
+  });
+});
+
+describe("down with a folder that is not a clone", () => {
+  it("refuses a non-empty repo folder without .git unless forced", async () => {
+    const ctx = context();
+    const folder = path.join(dir, "slots", "unit", "1", "api");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, "precious.txt"), "x");
+
+    await expect(down(ctx, 1, false)).rejects.toThrow(
+      /api: folder is not empty but is not a git clone/,
+    );
+    expect(existsSync(path.join(folder, "precious.txt"))).toBe(true);
+
+    await down(ctx, 1, true);
+    expect(existsSync(folder)).toBe(false);
+  });
+
+  it("does not block on an empty repo folder", async () => {
+    const ctx = context();
+    mkdirSync(path.join(dir, "slots", "unit", "1", "api"), { recursive: true });
+    await expect(down(ctx, 1, false)).resolves.toBeUndefined();
+  });
+});
+
+describe("ls with a damaged clone", () => {
+  it("prints 'unknown' when .git/HEAD is missing instead of aborting", async () => {
+    const ctx = context();
+    const slotRoot = path.join(dir, "slots", "unit", "1");
+    mkdirSync(path.join(slotRoot, "api", ".git"), { recursive: true });
+    mkdirSync(path.join(slotRoot, "web", ".git"), { recursive: true });
+    writeFileSync(path.join(slotRoot, "web", ".git", "HEAD"), "ref: refs/heads/ok\n");
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
+
+    await ls(ctx);
+
+    expect(lines).toContain(`  api: unknown  ${path.join(slotRoot, "api")}`);
+    expect(lines).toContain(`  web: ok  ${path.join(slotRoot, "web")}`);
+  });
+});
+
+describe("down when the repo path is a file", () => {
+  it("explains the problem instead of failing with ENOTDIR, and --force still removes the slot", async () => {
+    const ctx = context();
+    const slotRoot = path.join(dir, "slots", "unit", "1");
+    mkdirSync(slotRoot, { recursive: true });
+    writeFileSync(path.join(slotRoot, "api"), "not a folder");
+
+    const refused = down(ctx, 1, false);
+    await expect(refused).rejects.toThrow(/api: the repo path is a file, not a git clone/);
+    await expect(refused).rejects.not.toThrow(/ENOTDIR/);
+
+    await down(ctx, 1, true);
+    expect(existsSync(slotRoot)).toBe(false);
+  });
+});
+
+describe("watch", () => {
+  const slotRoot = () => path.join(dir, "slots", "unit", "1");
+
+  function writeSlotCompose(service: object): void {
+    mkdirSync(slotRoot(), { recursive: true });
+    writeFileSync(
+      path.join(slotRoot(), "compose.json"),
+      JSON.stringify({ services: { api: service } }),
+    );
+  }
+
+  function linkedClone(): string {
+    const clone = path.join(slotRoot(), "api");
+    const outside = path.join(dir, "outside");
+    mkdirSync(path.join(clone, ".git"), { recursive: true });
+    mkdirSync(outside);
+    symlinkSync(
+      outside,
+      path.join(clone, "src"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    return path.join(clone, "src");
+  }
+
+  it("asks for 'slots up' when the slot has no compose file", async () => {
+    await expect(watch(context(), 1)).rejects.toThrow(/run 'slots up' first/);
+  });
+
+  it("refuses to start when a bind path inside a clone is now a link", async () => {
+    const ctx = context();
+    writeSlotCompose({ volumes: [{ type: "bind", source: linkedClone(), target: "/app" }] });
+
+    await expect(watch(ctx, 1)).rejects.toThrow(/symlink/);
+  });
+
+  it("refuses to start when a develop.watch path inside a clone is now a link", async () => {
+    const ctx = context();
+    writeSlotCompose({
+      develop: { watch: [{ action: "sync", path: linkedClone(), target: "/app" }] },
+    });
+
+    await expect(watch(ctx, 1)).rejects.toThrow(/symlink/);
+  });
+
+  it("refuses to start when a bind path inside a worktree is now a link", async () => {
+    const checkout = makeCheckout("wt");
+    const outside = path.join(dir, "outside");
+    mkdirSync(outside);
+    const kind = process.platform === "win32" ? "junction" : "dir";
+    symlinkSync(outside, path.join(checkout, "src"), kind);
+    writeState({ api: { worktree: checkout }, web: { branch: "b" } });
+    writeSlotCompose({
+      volumes: [{ type: "bind", source: path.join(checkout, "src"), target: "/app" }],
+    });
+
+    await expect(watch(context(), 1)).rejects.toThrow(/symlink/);
+  });
+
+  it("reports a corrupt compose.json as a SlotsError", async () => {
+    const ctx = context();
+    mkdirSync(slotRoot(), { recursive: true });
+    writeFileSync(path.join(slotRoot(), "compose.json"), '{"services": ');
+
+    await expect(watch(ctx, 1)).rejects.toThrow(/compose\.json is unreadable.*slots up/);
+    await expect(watch(ctx, 1)).rejects.toThrow(SlotsError);
+  });
+});
+
+describe("stop and start", () => {
+  const slotRoot = () => path.join(dir, "slots", "unit", "1");
+
+  it.each([
+    ["stop", stop],
+    ["start", start],
+  ])("%s asks for 'slots up' when the slot was never brought up", async (_name, command) => {
+    await expect(command(context(), 1)).rejects.toThrow(
+      "slot 1 was never brought up; run 'slots up 1'",
+    );
+  });
+
+  it.each([
+    ["stop", stop],
+    ["start", start],
+  ])("%s rejects a slot outside 1..maxSlots", async (_name, command) => {
+    await expect(command(context(), 9)).rejects.toThrow(/between 1 and 3/);
+  });
+
+  it("start asks for 'slots up' when the slot has no containers", async () => {
+    mkdirSync(slotRoot(), { recursive: true });
+    writeFileSync(
+      path.join(slotRoot(), "compose.json"),
+      JSON.stringify({ services: { web: { image: "busybox" } } }),
+    );
+
+    await expect(start(context(), 1)).rejects.toThrow("slot 1 has no containers; run 'slots up 1'");
+  });
+
+  it("start reports a corrupt compose.json as a SlotsError", async () => {
+    mkdirSync(slotRoot(), { recursive: true });
+    writeFileSync(path.join(slotRoot(), "compose.json"), '{"services": ');
+
+    await expect(start(context(), 1)).rejects.toThrow(/compose\.json is unreadable.*slots up/);
+  });
+});
+
+describe("slot lock", () => {
+  const lockFile = () => path.join(dir, "slots", "unit", "1.lock");
+
+  function writeLock(content: string): void {
+    mkdirSync(path.dirname(lockFile()), { recursive: true });
+    writeFileSync(lockFile(), content);
+  }
+
+  it.each([
+    ["up", (ctx: CommandContext) => up(ctx, 1, { branch: "b" })],
+    ["down", (ctx: CommandContext) => down(ctx, 1, true)],
+    ["stop", (ctx: CommandContext) => stop(ctx, 1)],
+    ["start", (ctx: CommandContext) => start(ctx, 1)],
+  ])("%s refuses while a running process holds the lock, and keeps the lock", async (_n, run) => {
+    writeLock(String(process.pid));
+
+    await expect(run(context())).rejects.toThrow(
+      `slot 1 is busy: another slots command (pid ${process.pid}) is running on it`,
+    );
+    expect(readFileSync(lockFile(), "utf8")).toBe(String(process.pid));
+  });
+
+  it("takes over the lock of a process that has finished, and releases it", async () => {
+    const finished = execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" });
+    writeLock(finished.trim());
+
+    await down(context(), 1, true);
+
+    expect(existsSync(lockFile())).toBe(false);
+  });
+
+  it("takes over a lock file that holds no process id", async () => {
+    writeLock("not a pid");
+
+    await down(context(), 1, true);
+
+    expect(existsSync(lockFile())).toBe(false);
+  });
+
+  it("releases the lock when the command throws", async () => {
+    const ctx = context("hooks:\n  onDown: ['exit 1']\n");
+    mkdirSync(slotFolder(), { recursive: true });
+
+    await expect(down(ctx, 1, false)).rejects.toThrow(/exit 1/);
+
+    expect(existsSync(lockFile())).toBe(false);
+  });
+
+  it("is not listed by ls as a slot", async () => {
+    writeLock(String(process.pid));
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
+
+    await ls(context());
+
+    expect(lines).toEqual(["No slots for 'unit'."]);
+  });
+});
+
+describe("down says what it deletes and keeps", () => {
+  it("lists volumes, clone folders and worktrees before the hooks run", async () => {
+    const checkout = makeCheckout("wt");
+    writeState({ api: { worktree: checkout }, web: { branch: "b" } });
+    mkdirSync(path.join(slotFolder(), "web"));
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
+
+    await expect(down(context("hooks:\n  onDown: ['exit 1']\n"), 1, false)).rejects.toThrow(
+      /exit 1/,
+    );
+
+    expect(lines).toEqual([
+      "volumes deleted: none",
+      `clone folders deleted: ${path.join(slotFolder(), "web")}`,
+      `worktrees kept: ${checkout}`,
+    ]);
+  });
+});
+
+describe("after an up that failed midway", () => {
+  // ./api is not a Git repository, so the clone fails after slot.json was written
+  it("ls shows the slot as not brought up, and down removes it with a leftover .partial folder", async () => {
+    const ctx = context();
+    await expect(up(ctx, 1, { branch: "b" })).rejects.toThrow(/git clone/);
+    expect(existsSync(path.join(slotFolder(), "slot.json"))).toBe(true);
+    mkdirSync(path.join(slotFolder(), "api.partial"));
+    writeFileSync(path.join(slotFolder(), "api.partial", "half.txt"), "x");
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
+
+    await ls(ctx);
+    expect(lines).toContain("slot 1  not brought up");
+
+    await down(ctx, 1, false);
+    expect(existsSync(slotFolder())).toBe(false);
+  });
+});
+
+describe("servicesToStart", () => {
+  const model = {
+    services: {
+      web: { depends_on: { api: { condition: "service_started" } } },
+      api: { depends_on: { db: { condition: "service_started" }, cache: {} } },
+      db: {},
+      cache: {},
+      worker: { depends_on: { db: {} } },
+    },
+  };
+
+  it("returns null when no service is named", () => {
+    expect(servicesToStart(model, [])).toBeNull();
+  });
+
+  it("adds the depends_on closure of the named services", () => {
+    expect([...(servicesToStart(model, ["web"]) ?? [])].sort()).toEqual([
+      "api",
+      "cache",
+      "db",
+      "web",
+    ]);
+  });
+
+  it("does not add services nothing depends on", () => {
+    expect([...(servicesToStart(model, ["db"]) ?? [])]).toEqual(["db"]);
+  });
+
+  it("stops on a dependency cycle", () => {
+    const cyclic = { services: { a: { depends_on: { b: {} } }, b: { depends_on: { a: {} } } } };
+    expect([...(servicesToStart(cyclic, ["a"]) ?? [])].sort()).toEqual(["a", "b"]);
+  });
+
+  it("lists the valid services when a name is unknown", () => {
+    expect(() => servicesToStart(model, ["nope"])).toThrow(
+      "unknown service 'nope' (services: web, api, db, cache, worker)",
+    );
+  });
+});
+
+describe("servicesWithHealthcheck", () => {
+  it("lists services with a healthcheck, not disabled ones or one-shot jobs", () => {
+    const model = {
+      services: {
+        db: { healthcheck: { test: ["CMD", "pg_isready"] } },
+        web: { healthcheck: { test: "curl -f localhost" } },
+        off: { healthcheck: { disable: true } },
+        none: { healthcheck: { test: ["NONE"] } },
+        job: { restart: "no" },
+        empty: { healthcheck: null },
+      },
+    };
+    expect(servicesWithHealthcheck(model)).toEqual(["db", "web"]);
+  });
+
+  it("returns nothing when no service has one", () => {
+    expect(servicesWithHealthcheck({ services: { a: {}, b: {} } })).toEqual([]);
+    expect(servicesWithHealthcheck({ services: {} })).toEqual([]);
+  });
+});
+
+describe("assertPortsFree", () => {
+  const model = (ports: Record<string, unknown>[]) => ({ services: { web: { ports } } });
+
+  async function holdTcp(): Promise<{ port: number; close: () => Promise<void> }> {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve));
+    const { port } = server.address() as AddressInfo;
+    return { port, close: () => new Promise((resolve) => server.close(() => resolve())) };
+  }
+
+  it("names the service and port when another program holds a tcp port", async () => {
+    const held = await holdTcp();
+    try {
+      const check = assertPortsFree(model([{ published: String(held.port), target: 80 }]));
+      await expect(check).rejects.toThrow(SlotsError);
+      await expect(check).rejects.toThrow(`web: 0.0.0.0:${held.port}/tcp (EADDRINUSE)`);
+    } finally {
+      await held.close();
+    }
+  });
+
+  it("detects a held udp port", async () => {
+    const socket = createSocket("udp4");
+    await new Promise<void>((resolve) => socket.bind(0, "0.0.0.0", resolve));
+    const { port } = socket.address();
+    try {
+      await expect(
+        assertPortsFree(model([{ published: String(port), target: 53, protocol: "udp" }])),
+      ).rejects.toThrow(`web: 0.0.0.0:${port}/udp`);
+    } finally {
+      await new Promise<void>((resolve) => socket.close(resolve));
+    }
+  });
+
+  it("passes for free ports and ignores entries without a published port", async () => {
+    const held = await holdTcp();
+    await held.close();
+    await expect(
+      assertPortsFree(model([{ published: String(held.port), target: 80 }, { target: 9000 }])),
+    ).resolves.toBeUndefined();
+  });
+});

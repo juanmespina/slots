@@ -1,0 +1,21 @@
+services:
+  web:
+    image: nginx:alpine
+    container_name: demo_web
+    ports:
+      - "8080:80"
+    volumes:
+      - ./web/site:/usr/share/nginx/html:ro
+  db:
+    image: postgres:17-alpine
+    container_name: demo_db
+    environment:
+      POSTGRES_PASSWORD: pa$$word
+      LITERAL: a$$b
+    ports:
+      - "5433:5432"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+
+volumes:
+  db_data:

@@ -1,0 +1,143 @@
+import { constants, lstatSync } from "node:fs";
+import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { assertNoSymlinks } from "./safefs.ts";
+
+export class EnvError extends Error {
+  override name = "EnvError";
+}
+
+export interface TemplateContext {
+  slot: number;
+  portStep: number;
+  /** Slot clone folder per repo name. */
+  dirs: Record<string, string>;
+}
+
+const TEMPLATE = /\{(slot|port:(\d+)|dir:([a-z0-9][a-z0-9_-]*))\}/g;
+
+/**
+ * Replaces `{slot}`, `{port:N}` and `{dir:repo}`; any other braces stay as written.
+ * `quoteDir` wraps folder values, so a path with spaces is safe inside a shell command.
+ */
+export function renderTemplate(
+  text: string,
+  context: TemplateContext,
+  quoteDir: (dir: string) => string = (dir) => dir,
+): string {
+  return text.replace(TEMPLATE, (_match, token: string, port?: string, repo?: string) => {
+    if (token === "slot") return String(context.slot);
+    if (port) return String(Number(port) + context.slot * context.portStep);
+    const dir = context.dirs[repo ?? ""];
+    if (dir === undefined) throw new EnvError(`unknown repo '${repo}' in template {dir:${repo}}`);
+    return quoteDir(dir);
+  });
+}
+
+// lstat, so a dangling link counts as existing and is never replaced by a copy
+const exists = (file: string) => {
+  try {
+    lstatSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+function insideRepo(repoDir: string, relative: string): string {
+  const resolved = path.resolve(repoDir, relative);
+  const back = path.relative(repoDir, resolved);
+  if (back === "" || back.startsWith("..") || path.isAbsolute(back)) {
+    throw new EnvError(`env file '${relative}' must be a file inside the repo`);
+  }
+  return resolved;
+}
+
+/**
+ * Copies gitignored files (such as `.env`) from the main checkout into the clone.
+ * Files that already exist in the clone are kept, so edits made in the slot survive
+ * and a repeated `up` after a failed first run fills in what is missing.
+ */
+export async function copyEnvFiles(source: string, dest: string, files: string[]): Promise<void> {
+  for (const file of files) {
+    const from = insideRepo(source, file);
+    const to = insideRepo(dest, file);
+    assertNoSymlinks(dest, to);
+    if (exists(to)) continue;
+    await mkdir(path.dirname(to), { recursive: true });
+    try {
+      // COPYFILE_EXCL fails instead of writing through anything that appeared since the check
+      await copyFile(from, to, constants.COPYFILE_EXCL);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") continue;
+      if (code === "ENOENT") throw new EnvError(`env file not found in main checkout: ${from}`);
+      throw error;
+    }
+  }
+}
+
+// a whole number: not part of a longer number, a word or a decimal
+const WHOLE_NUMBER = /(?<![\w.])\d+(?!\w)/g;
+
+/**
+ * The keys of KEY=value lines in `text` whose value holds one of `ports` as a whole number
+ * (`:3000`, `=3000`, not `30001`), once per key and port. Keys in `skip` are ignored. Only
+ * key names and ports are returned, never values, so callers can print them safely.
+ * ponytail: line-based; multi-line quoted values and `export` prefixes other than `export ` are
+ * not understood.
+ */
+export function findPortReferences(
+  text: string,
+  ports: ReadonlySet<number>,
+  skip: ReadonlySet<string>,
+): { key: string; port: number }[] {
+  const found = new Map<string, { key: string; port: number }>();
+  for (const line of text.split(/\r?\n/)) {
+    const separator = line.indexOf("=");
+    if (separator < 1 || line.trimStart().startsWith("#")) continue;
+    const key = line
+      .slice(0, separator)
+      .replace(/^\s*export\s+/, "")
+      .trim();
+    if (skip.has(key)) continue;
+    for (const [match] of line.slice(separator + 1).matchAll(WHOLE_NUMBER)) {
+      const port = Number(match);
+      if (ports.has(port)) found.set(`${key}:${port}`, { key, port });
+    }
+  }
+  return [...found.values()];
+}
+
+/** Sets KEY=value lines in `<repo>/.env`, replacing existing keys and creating the file if needed. */
+export async function setEnvValues(
+  repoDir: string,
+  values: Record<string, string>,
+  context: TemplateContext,
+): Promise<void> {
+  const entries = Object.entries(values);
+  if (entries.length === 0) return;
+
+  const file = path.join(repoDir, ".env");
+  assertNoSymlinks(repoDir, file);
+  let text = "";
+  try {
+    text = await readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text === "" ? [] : text.replace(/(\r?\n)$/, "").split(/\r?\n/);
+  for (const [key, template] of entries) {
+    const line = `${key}=${renderTemplate(template, context)}`;
+    const index = lines.findIndex((existing) => existing.startsWith(`${key}=`));
+    if (index === -1) lines.push(line);
+    else lines[index] = line;
+  }
+  // rename replaces a link planted at `file` instead of following it; "wx" refuses an existing temp name
+  const temporary = `${file}.slots-${process.pid}.tmp`;
+  await rm(temporary, { force: true });
+  await writeFile(temporary, lines.join(eol) + eol, { flag: "wx" });
+  await rename(temporary, file);
+}

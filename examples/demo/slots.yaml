@@ -1,0 +1,17 @@
+name: demo
+compose: ./docker-compose.yml
+maxSlots: 3
+portStep: 100
+repos:
+  - name: web
+    path: ./web
+    branchFrom: main
+    env:
+      copy: [.env]
+      set:
+        SLOT_PORT: "{port:8080}"
+  - name: api
+    path: ./api
+    branchFrom: main
+    commands: # printed by `slots context`, never run by slots
+      test: docker compose exec web nginx -t

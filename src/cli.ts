@@ -1,0 +1,108 @@
+#!/usr/bin/env node
+import { parseArgs } from "node:util";
+import {
+  down,
+  locateSlot,
+  ls,
+  showContext,
+  start,
+  stop,
+  up,
+  watch,
+  SlotsError,
+} from "./commands.ts";
+import { loadConfig } from "./config.ts";
+
+const USAGE = `Usage: slots <command> [slot] [options]
+
+Commands:
+  up <slot> [--branch <name>] [--worktree <repo>=<path>]... [service...]
+                              create or update slot <slot>; repos named with
+                              --worktree use that folder, the others are cloned
+                              on --branch; with service names, only those
+                              services and their depends_on start
+  down <slot> [--force]       remove slot <slot> (refuses if work would be lost)
+  stop <slot>                 stop the containers of slot <slot>; containers, volumes
+                              and clones stay
+  start <slot>                start the stopped containers of slot <slot> again; it
+                              does not rebuild, re-clone or run the onUp hooks
+                              (use 'up' for that)
+  ls                          list slots
+  context [slot]              print how to run and test a slot; without a slot,
+                              the slot that contains the current folder
+  watch <slot>                run 'docker compose watch' for the slot
+
+Options:
+  --config <file>       slots.yaml to use (default: ./slots.yaml; for
+                        'context' without a slot: the one saved by 'up')
+  --branch <name>       branch to check out in every cloned repo (up)
+  --worktree <repo>=<path>
+                        use an existing worktree for <repo> (up, repeatable)
+  --force               skip the safety checks (down)
+  -h, --help            show this help
+`;
+
+async function main(): Promise<void> {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      config: { type: "string" },
+      branch: { type: "string" },
+      worktree: { type: "string", multiple: true },
+      force: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+
+  const [command, slotArg, ...extra] = positionals;
+  const services = command === "up" ? extra : [];
+  if (values.help || !command) {
+    console.log(USAGE);
+    return;
+  }
+  if (command !== "up" && extra.length > 0) {
+    throw new SlotsError(`unexpected argument '${extra[0]}'`);
+  }
+
+  const slotNumber = (value: string) => {
+    if (!/^[0-9]+$/.test(value)) throw new SlotsError(`'${value}' is not a slot number`);
+    return Number(value);
+  };
+  const slot = () => {
+    if (slotArg === undefined) throw new SlotsError(`'${command}' needs a slot number`);
+    return slotNumber(slotArg);
+  };
+
+  if (command === "context") {
+    const target = locateSlot({
+      slot: slotArg === undefined ? null : slotNumber(slotArg),
+      configFile: values.config,
+      cwd: process.cwd(),
+    });
+    return showContext(target.config, target.slot);
+  }
+
+  const context = { config: loadConfig(values.config ?? "slots.yaml") };
+
+  switch (command) {
+    case "up":
+      return up(context, slot(), { branch: values.branch, worktrees: values.worktree, services });
+    case "down":
+      return down(context, slot(), values.force);
+    case "stop":
+      return stop(context, slot());
+    case "start":
+      return start(context, slot());
+    case "watch":
+      return watch(context, slot());
+    case "ls":
+      return ls(context);
+    default:
+      throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`);
+  }
+}
+
+main().catch((error: unknown) => {
+  console.error(`slots: ${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+});

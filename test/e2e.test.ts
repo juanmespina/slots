@@ -1,0 +1,675 @@
+import { execFile, execFileSync, execSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { createServer } from "node:net";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+// Real Docker and real git. Needs Docker running and network access to pull images.
+vi.setConfig({ testTimeout: 15 * 60_000, hookTimeout: 15 * 60_000 });
+
+const repoRoot = path.resolve(import.meta.dirname, "..");
+const cli = path.join(repoRoot, "dist", "cli.js");
+const demo = path.join(repoRoot, "examples", "demo");
+
+const id = `e2e${randomBytes(3).toString("hex")}`;
+const projectOf = (slot: number) => `${id}-slot${slot}`;
+
+let tmp: string;
+let main: string;
+let configFile: string;
+let slotsDir: string;
+const ports = { web: 0, db: 0 };
+
+interface Result {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+function run(command: string, args: string[], cwd?: string): Promise<Result> {
+  return new Promise((resolve) => {
+    execFile(
+      command,
+      args,
+      { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
+        resolve({ code, stdout, stderr });
+      },
+    );
+  });
+}
+
+const describeResult = (result: Result) =>
+  `exit ${result.code}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`;
+
+async function ok(result: Promise<Result>): Promise<string> {
+  const finished = await result;
+  if (finished.code !== 0) throw new Error(describeResult(finished));
+  return finished.stdout;
+}
+
+const slots = (...args: string[]) => run("node", [cli, ...args, "--config", configFile]);
+
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+
+function isFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const server = createServer();
+    server.once("error", () => resolve(false));
+    server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
+  });
+}
+
+// Every port the test will publish: base + slot * 100 for slots 0..3.
+async function pickPorts(): Promise<void> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const base = 20000 + Math.floor(Math.random() * 8000) * 3;
+    const candidate = { web: base, db: base + 1000 };
+    const needed = [0, 1, 2, 3].flatMap((slot) => [
+      candidate.web + slot * 100,
+      candidate.db + slot * 100,
+    ]);
+    if ((await Promise.all(needed.map(isFree))).every(Boolean)) {
+      Object.assign(ports, candidate);
+      return;
+    }
+  }
+  throw new Error("could not find free ports");
+}
+
+function containers(slot: number, service?: string, all = false): string[] {
+  const filters = ["--filter", `label=com.docker.compose.project=${projectOf(slot)}`];
+  if (service) filters.push("--filter", `label=com.docker.compose.service=${service}`);
+  const out = execFileSync(
+    "docker",
+    ["ps", ...(all ? ["-a"] : []), ...filters, "--format", "{{.Names}}"],
+    { encoding: "utf8" },
+  );
+  return out.split("\n").filter(Boolean);
+}
+
+const volumes = (slot: number) =>
+  execFileSync(
+    "docker",
+    ["volume", "ls", "--filter", `label=com.docker.compose.project=${projectOf(slot)}`, "-q"],
+    { encoding: "utf8" },
+  )
+    .split("\n")
+    .filter(Boolean);
+
+async function psql(slot: number, sql: string): Promise<string> {
+  const [name] = containers(slot, "db");
+  return (
+    await ok(run("docker", ["exec", name as string, "psql", "-U", "postgres", "-tA", "-c", sql]))
+  ).trim();
+}
+
+async function waitFor(what: string, check: () => Promise<boolean>, seconds = 90): Promise<void> {
+  for (let i = 0; i < seconds; i++) {
+    if (await check()) return;
+    await sleep(1000);
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+const waitForPostgres = (slot: number) =>
+  waitFor(`postgres of slot ${slot}`, async () => {
+    const [name] = containers(slot, "db");
+    return (
+      !!name && (await run("docker", ["exec", name, "pg_isready", "-U", "postgres"])).code === 0
+    );
+  });
+
+// nginx behind Docker Desktop's port forward can accept and close a connection while it starts,
+// so a fetch right after `up` retries until the server answers.
+async function fetchText(port: number, file = ""): Promise<string> {
+  let text = "";
+  await waitFor(`port ${port}`, async () => {
+    try {
+      text = await (await fetch(`http://127.0.0.1:${port}/${file}`)).text();
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  return text;
+}
+
+function makeRepo(name: string, files: Record<string, string>): string {
+  const dir = path.join(main, name);
+  mkdirSync(dir, { recursive: true });
+  git(dir, "init", "-b", "main");
+  for (const [file, content] of Object.entries(files)) {
+    mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    writeFileSync(path.join(dir, file), content);
+  }
+  git(dir, "add", ".");
+  git(dir, "commit", "-m", "initial");
+  return dir;
+}
+
+function replaceAll(text: string, from: string, to: string): string {
+  expect(text).toContain(from);
+  return text.replaceAll(from, to);
+}
+
+beforeAll(async () => {
+  tmp = mkdtempSync(path.join(tmpdir(), "slots-e2e-"));
+  main = path.join(tmp, "main");
+  slotsDir = path.join(tmp, "slots");
+  mkdirSync(main);
+  await pickPorts();
+
+  const web = makeRepo("web", {
+    "site/index.html": "<h1>main</h1>\n",
+    ".gitignore": ".env\nconfig/app.env\n",
+  });
+  writeFileSync(path.join(web, ".env"), `FROM_MAIN=1\nWEB_URL=http://localhost:${ports.web}\n`);
+  mkdirSync(path.join(web, "config"));
+  writeFileSync(path.join(web, "config", "app.env"), "APP=1\n");
+  makeRepo("api", { "app.txt": "api\n" });
+
+  let compose = readFileSync(path.join(demo, "docker-compose.yml"), "utf8");
+  compose = replaceAll(compose, "demo_", `${id}_`);
+  compose = replaceAll(compose, '"8080:80"', `"${ports.web}:80"`);
+  compose = replaceAll(compose, '"5433:5432"', `"${ports.db}:5432"`);
+  // `up` must return only after this check passes
+  compose = replaceAll(
+    compose,
+    "      - db_data:/var/lib/postgresql/data",
+    `      - db_data:/var/lib/postgresql/data\n    healthcheck:\n      test: ["CMD-SHELL", "pg_isready -U postgres"]\n      interval: 1s`,
+  );
+  writeFileSync(path.join(main, "docker-compose.yml"), compose);
+
+  let config = readFileSync(path.join(demo, "slots.yaml"), "utf8");
+  config = replaceAll(config, "name: demo", `name: ${id}`);
+  config = replaceAll(config, "copy: [.env]", "copy: [.env, config/app.env]");
+  config = replaceAll(config, "{port:8080}", `{port:${ports.web}}`);
+  config += `slotsDir: ${slotsDir.replaceAll("\\", "/")}\n`;
+  configFile = path.join(main, "slots.yaml");
+  writeFileSync(configFile, config);
+
+  execSync("pnpm build", { cwd: repoRoot, stdio: "ignore" });
+});
+
+afterAll(async () => {
+  for (const slot of [1, 2, 3]) {
+    await slots("down", String(slot), "--force");
+    await run("docker", [
+      "compose",
+      "-p",
+      projectOf(slot),
+      "down",
+      "--volumes",
+      "--remove-orphans",
+    ]);
+  }
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+describe("two slots at once", () => {
+  it("up 1 and up 2 run together without collisions", async () => {
+    const [first, second] = await Promise.all([
+      slots("up", "1", "--branch", "feature/one"),
+      slots("up", "2", "--branch", "feature/two"),
+    ]);
+    expect(first.code, describeResult(first)).toBe(0);
+    expect(second.code, describeResult(second)).toBe(0);
+
+    const one = containers(1);
+    const two = containers(2);
+    expect(one).toHaveLength(2);
+    expect(two).toHaveLength(2);
+    expect(new Set([...one, ...two]).size).toBe(4);
+    expect([...one, ...two].filter((name) => name.startsWith(`${id}_`))).toEqual([]);
+
+    // up waited for the healthcheck, so the database is healthy right away
+    for (const slot of [1, 2]) {
+      const [db] = containers(slot, "db");
+      const health = execFileSync(
+        "docker",
+        ["inspect", "--format", "{{.State.Health.Status}}", db as string],
+        { encoding: "utf8" },
+      );
+      expect(health.trim()).toBe("healthy");
+    }
+
+    // env files that hold a port the slot moves get a warning with the key and port, no value
+    expect(second.stderr).toContain(
+      `[web] .env: WEB_URL contains port ${ports.web}, which slot 2 publishes as ${ports.web + 200}; use {port:${ports.web}} in env.set`,
+    );
+    expect(second.stderr).not.toContain("localhost:");
+  });
+
+  it("publishes every service on the slot's own port", async () => {
+    expect(await fetchText(ports.web + 100)).toContain("main");
+    expect(await fetchText(ports.web + 200)).toContain("main");
+    await expect(fetch(`http://127.0.0.1:${ports.web}/`)).rejects.toThrow();
+  });
+
+  it("serves each slot's own copy of the code", async () => {
+    writeFileSync(path.join(slotsDir, id, "1", "web", "site", "slot.txt"), "one");
+    writeFileSync(path.join(slotsDir, id, "2", "web", "site", "slot.txt"), "two");
+
+    expect(await fetchText(ports.web + 100, "slot.txt")).toBe("one");
+    expect(await fetchText(ports.web + 200, "slot.txt")).toBe("two");
+    expect(existsSync(path.join(main, "web", "site", "slot.txt"))).toBe(false);
+  });
+
+  it("keeps the main checkouts untouched", () => {
+    for (const repo of ["web", "api"]) {
+      const dir = path.join(main, repo);
+      expect(git(dir, "branch", "--show-current")).toBe("main");
+      expect(git(dir, "branch", "--format=%(refname:short)")).toBe("main");
+      expect(git(dir, "status", "--short")).toBe("");
+    }
+  });
+
+  it("copies .env from the main checkout and applies env.set with the slot port", () => {
+    const env = readFileSync(path.join(slotsDir, id, "2", "web", ".env"), "utf8");
+    expect(env).toContain("FROM_MAIN=1");
+    expect(env).toContain(`SLOT_PORT=${ports.web + 200}`);
+  });
+
+  it("gives each slot its own database", async () => {
+    await waitForPostgres(1);
+    await waitForPostgres(2);
+
+    await psql(1, "create table t(v text)");
+    await psql(1, "insert into t values ('one')");
+    await expect(psql(2, "select * from t")).rejects.toThrow(/does not exist/);
+
+    await psql(2, "create table t(v text)");
+    await psql(2, "insert into t values ('two')");
+
+    expect(await psql(1, "select v from t")).toBe("one");
+    expect(await psql(2, "select v from t")).toBe("two");
+  });
+
+  it("does not interpolate literal dollar signs a second time", async () => {
+    const [name] = containers(1, "db");
+    const literal = await ok(run("docker", ["exec", name as string, "printenv", "LITERAL"]));
+    expect(literal.trim()).toBe("a$b");
+  });
+
+  it("re-running up on a running slot reuses the clone and keeps it serving", async () => {
+    const marker = path.join(slotsDir, id, "1", "web", "rerun.txt");
+    writeFileSync(marker, "kept");
+
+    const again = await slots("up", "1", "--branch", "feature/one");
+
+    expect(again.code, describeResult(again)).toBe(0);
+    expect(readFileSync(marker, "utf8")).toBe("kept");
+    expect(git(path.join(slotsDir, id, "1", "web"), "branch", "--show-current")).toBe(
+      "feature/one",
+    );
+    expect(containers(1)).toHaveLength(2);
+    expect(await fetchText(ports.web + 100)).toContain("main");
+
+    rmSync(marker);
+  });
+
+  it("lists both slots with their branches", async () => {
+    const out = await ok(slots("ls"));
+    expect(out).toContain("slot 1");
+    expect(out).toContain("slot 2");
+    expect(out).toContain(`web: feature/one  ${path.join(slotsDir, id, "1", "web")}`);
+    expect(out).toContain(`api: feature/two  ${path.join(slotsDir, id, "2", "api")}`);
+  });
+});
+
+describe("working in the clone", () => {
+  const clone = (slot: number, repo: string) => path.join(slotsDir, id, String(slot), repo);
+
+  it("has the slot branch checked out and normal host git works", () => {
+    expect(git(clone(1, "web"), "branch", "--show-current")).toBe("feature/one");
+    expect(git(clone(2, "api"), "branch", "--show-current")).toBe("feature/two");
+    expect(git(clone(1, "api"), "status", "--short")).toBe("");
+  });
+
+  it("has no workspace container", () => {
+    expect(containers(1, "workspace")).toEqual([]);
+  });
+});
+
+describe("down", () => {
+  it("refuses while the slot has uncommitted changes", async () => {
+    // slot.txt was written into the web clone by an earlier test
+    rmSync(path.join(slotsDir, id, "1", "web", "site", "slot.txt"));
+    const dirty = path.join(slotsDir, id, "1", "api", "dirty.txt");
+    writeFileSync(dirty, "work in progress");
+
+    const result = await slots("down", "1");
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("api: uncommitted changes");
+    expect(containers(1)).toHaveLength(2);
+    expect(existsSync(dirty)).toBe(true);
+
+    rmSync(dirty);
+  });
+
+  it("refuses while the slot has commits that were not pushed", async () => {
+    const api = path.join(slotsDir, id, "1", "api");
+    writeFileSync(path.join(api, "work.txt"), "committed");
+    git(api, "add", ".");
+    git(api, "commit", "-m", "local work");
+
+    const result = await slots("down", "1");
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("api: 1 commit(s) not pushed");
+    expect(containers(1)).toHaveLength(2);
+    expect(existsSync(api)).toBe(true);
+  });
+
+  it("accepts the commit once it is pushed from the clone with plain git", async () => {
+    const api = path.join(slotsDir, id, "1", "api");
+    git(api, "push", "origin", "feature/one");
+
+    expect(git(path.join(main, "api"), "log", "-1", "--format=%s", "feature/one")).toBe(
+      "local work",
+    );
+    expect(git(path.join(main, "api"), "branch", "--show-current")).toBe("main");
+
+    writeFileSync(path.join(api, "more.txt"), "more");
+    git(api, "add", ".");
+    git(api, "commit", "-m", "after the push");
+    const result = await slots("down", "1");
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("api: 1 commit(s) not pushed");
+
+    git(api, "reset", "--hard", "HEAD~1");
+  });
+
+  it("removes slot 1 completely and leaves slot 2 running", async () => {
+    await ok(slots("down", "1"));
+
+    expect(containers(1, undefined, true)).toEqual([]);
+    expect(volumes(1)).toEqual([]);
+    expect(existsSync(path.join(slotsDir, id, "1"))).toBe(false);
+
+    expect(containers(2)).toHaveLength(2);
+    expect(await psql(2, "select v from t")).toBe("two");
+    expect(await fetchText(ports.web + 200, "slot.txt")).toBe("two");
+  });
+
+  it("removes a dirty slot with --force", async () => {
+    writeFileSync(path.join(slotsDir, id, "2", "api", "dirty.txt"), "x");
+
+    await ok(slots("down", "2", "--force"));
+
+    expect(containers(2, undefined, true)).toEqual([]);
+    expect(volumes(2)).toEqual([]);
+    expect(existsSync(path.join(slotsDir, id, "2"))).toBe(false);
+  });
+});
+
+describe("worktree mode", () => {
+  const worktree = () => path.join(tmp, "wt-web");
+  const page = () => path.join(worktree(), "site", "index.html");
+
+  it("serves uncommitted and new files of the worktree", async () => {
+    git(path.join(main, "web"), "worktree", "add", worktree(), "-b", "task-wt");
+    writeFileSync(page(), "<h1>uncommitted</h1>\n");
+    writeFileSync(path.join(worktree(), "site", "new.txt"), "brand new");
+
+    const up = await slots("up", "1", "--branch", "feature/wt", "--worktree", `web=${worktree()}`);
+
+    expect(up.code, describeResult(up)).toBe(0);
+    expect(await fetchText(ports.web + 100)).toContain("uncommitted");
+    expect(await fetchText(ports.web + 100, "new.txt")).toBe("brand new");
+  });
+
+  it("writes nothing into the worktree, warns, and gives env.set to the service", async () => {
+    expect(git(worktree(), "status", "--short")).toBe(
+      ["M site/index.html", "?? site/new.txt"].join("\n"),
+    );
+    expect(existsSync(path.join(worktree(), ".env"))).toBe(false);
+
+    const [name] = containers(1, "web");
+    const value = await ok(run("docker", ["exec", name as string, "printenv", "SLOT_PORT"]));
+    expect(value.trim()).toBe(String(ports.web + 100));
+
+    const again = await slots(
+      "up",
+      "1",
+      "--branch",
+      "feature/wt",
+      "--worktree",
+      `web=${worktree()}`,
+    );
+    expect(again.stderr).toContain("apps that read .env themselves will not see them");
+    expect(again.stderr).toContain(`cp "${path.join(main, "web", ".env")}"`);
+  });
+
+  it("lists the worktree and refuses to switch the repo to a clone", async () => {
+    const out = await ok(slots("ls"));
+    expect(out).toContain(`web: worktree ${realpathSync.native(worktree())} (task-wt)`);
+    expect(out).toContain(`api: feature/wt  ${path.join(slotsDir, id, "1", "api")}`);
+
+    const clone = await slots("up", "1", "--branch", "feature/wt");
+    expect(clone.code).toBe(1);
+    expect(clone.stderr).toContain("Run 'slots down 1' first");
+  });
+
+  it("context finds the slot from the worktree folder and prints the port and status", async () => {
+    const out = await ok(run("node", [cli, "context", "--config", configFile], worktree()));
+
+    expect(out).toContain(`slot 1 (${id})`);
+    expect(out).toContain(`localhost:${ports.web + 100}`);
+    expect(out).toMatch(/web: running/);
+    const state = JSON.parse(readFileSync(path.join(slotsDir, id, "1", "slot.json"), "utf8"));
+    expect(state.config).toBe(configFile);
+  });
+
+  it("down removes the slot and leaves the worktree with its uncommitted files", async () => {
+    await ok(slots("down", "1"));
+
+    expect(containers(1, undefined, true)).toEqual([]);
+    expect(existsSync(path.join(slotsDir, id, "1"))).toBe(false);
+    expect(readFileSync(page(), "utf8")).toBe("<h1>uncommitted</h1>\n");
+    expect(readFileSync(path.join(worktree(), "site", "new.txt"), "utf8")).toBe("brand new");
+    expect(git(worktree(), "branch", "--show-current")).toBe("task-wt");
+  });
+});
+
+describe("up with a service name", () => {
+  it("starts only that service and its dependencies", async () => {
+    const up = await slots("up", "1", "--branch", "feature/subset", "db");
+
+    expect(up.code, describeResult(up)).toBe(0);
+    expect(containers(1, "db")).toHaveLength(1);
+    expect(containers(1, "web", true)).toEqual([]);
+    expect(up.stdout).toContain(`db: http://localhost:${ports.db + 100}`);
+    expect(up.stdout).not.toContain(`web: http://localhost`);
+    await ok(slots("down", "1", "--force"));
+  });
+
+  it("refuses an unknown service and lists the valid ones", async () => {
+    const up = await slots("up", "1", "--branch", "feature/subset", "nope");
+
+    expect(up.code).toBe(1);
+    expect(up.stderr).toContain("unknown service 'nope' (services: ");
+    expect(existsSync(path.join(slotsDir, id, "1"))).toBe(false);
+  });
+});
+
+describe("stop and start", () => {
+  it("stop keeps containers and volumes, start brings the same data back", async () => {
+    const up = await slots("up", "1", "--branch", "feature/stop");
+    expect(up.code, describeResult(up)).toBe(0);
+    await waitForPostgres(1);
+    await psql(1, "create table t(v text)");
+    await psql(1, "insert into t values ('kept')");
+    const volumeNames = volumes(1);
+    expect(volumeNames.length).toBeGreaterThan(0);
+
+    await ok(slots("stop", "1"));
+
+    expect(containers(1)).toEqual([]);
+    expect(containers(1, undefined, true)).toHaveLength(2);
+    expect(volumes(1)).toEqual(volumeNames);
+    expect(existsSync(path.join(slotsDir, id, "1", "web"))).toBe(true);
+
+    await ok(slots("start", "1"));
+
+    expect(containers(1)).toHaveLength(2);
+    await waitForPostgres(1);
+    expect(await psql(1, "select v from t")).toBe("kept");
+    expect(await fetchText(ports.web + 100)).toContain("main");
+
+    const down = await ok(slots("down", "1"));
+    expect(down).toContain(`volumes deleted: ${volumeNames.join(", ")}`);
+    expect(down).toContain(
+      `clone folders deleted: ${path.join(slotsDir, id, "1", "web")}, ${path.join(slotsDir, id, "1", "api")}`,
+    );
+    expect(down).toContain("worktrees kept: none");
+    expect(volumes(1)).toEqual([]);
+  });
+
+  it("start refuses when another program took a port of the stopped slot", async () => {
+    await ok(slots("up", "1", "--branch", "feature/stop"));
+    await ok(slots("stop", "1"));
+    const taken = createServer();
+    await new Promise<void>((resolve) => taken.listen(ports.web + 100, "0.0.0.0", resolve));
+    try {
+      const start = await slots("start", "1");
+
+      expect(start.code).toBe(1);
+      expect(start.stderr).toContain("host ports are not available");
+      expect(containers(1)).toEqual([]);
+    } finally {
+      await new Promise((resolve) => taken.close(resolve));
+    }
+    await ok(slots("down", "1", "--force"));
+  });
+});
+
+describe("recovery after an up that failed midway", () => {
+  const webGit = () => path.join(main, "web", ".git");
+  const brokenGit = () => path.join(main, "web", ".git.off");
+
+  it("lists the slot as not brought up, then up succeeds and down removes it with a .partial folder", async () => {
+    renameSync(webGit(), brokenGit());
+    let failed: Result;
+    try {
+      failed = await slots("up", "1", "--branch", "feature/recover");
+    } finally {
+      renameSync(brokenGit(), webGit());
+    }
+    expect(failed.code).toBe(1);
+    expect(failed.stderr).toContain("git clone");
+    expect(await ok(slots("ls"))).toContain("slot 1  not brought up");
+
+    const again = await slots("up", "1", "--branch", "feature/recover");
+    expect(again.code, describeResult(again)).toBe(0);
+    expect(containers(1)).toHaveLength(2);
+
+    mkdirSync(path.join(slotsDir, id, "1", "web.partial"));
+    await ok(slots("down", "1"));
+    expect(existsSync(path.join(slotsDir, id, "1"))).toBe(false);
+    expect(containers(1, undefined, true)).toEqual([]);
+  });
+});
+
+describe("host file operations do not follow links planted in a slot", () => {
+  const webClone = () => path.join(slotsDir, id, "3", "web");
+  const outside = () => path.join(tmp, "outside");
+  const linkDir = (target: string, link: string) =>
+    symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+
+  it("refuses a linked folder in an env.copy path and leaves the folder outside the slot alone", async () => {
+    const first = await slots("up", "3", "--branch", "feature/links");
+    expect(first.code, describeResult(first)).toBe(0);
+    mkdirSync(outside());
+    writeFileSync(path.join(outside(), "keep.txt"), "keep");
+    rmSync(path.join(webClone(), "config"), { recursive: true });
+    linkDir(outside(), path.join(webClone(), "config"));
+
+    const again = await slots("up", "3", "--branch", "feature/links");
+
+    expect(again.code).toBe(1);
+    expect(again.stderr).toMatch(/symlink/);
+    expect(readdirSync(outside())).toEqual(["keep.txt"]);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses a linked .env and does not write through it",
+    async () => {
+      rmSync(path.join(webClone(), "config"));
+      mkdirSync(path.join(webClone(), "config"));
+      const target = path.join(tmp, "outside.env");
+      writeFileSync(target, "SECRET=1\n");
+      rmSync(path.join(webClone(), ".env"));
+      symlinkSync(target, path.join(webClone(), ".env"), "file");
+
+      const again = await slots("up", "3", "--branch", "feature/links");
+
+      expect(again.code).toBe(1);
+      expect(again.stderr).toMatch(/symlink/);
+      expect(readFileSync(target, "utf8")).toBe("SECRET=1\n");
+    },
+  );
+
+  it("refuses a link at a path that docker would bind-mount, and mounts nothing", async () => {
+    // earlier tests left links behind; restore real files so only the mount path is wrong
+    rmSync(path.join(webClone(), "config"), { recursive: true, force: true });
+    mkdirSync(path.join(webClone(), "config"));
+    rmSync(path.join(webClone(), ".env"), { force: true });
+    writeFileSync(path.join(webClone(), ".env"), "FROM_MAIN=1\n");
+
+    const webBefore = containers(3, "web");
+    const idBefore = await ok(
+      run("docker", ["inspect", "--format", "{{.Id}}", webBefore[0] as string]),
+    );
+    const secretDir = path.join(tmp, "secret-site");
+    mkdirSync(secretDir, { recursive: true });
+    writeFileSync(path.join(secretDir, "index.html"), "<h1>host secret</h1>");
+    rmSync(path.join(webClone(), "site"), { recursive: true });
+    linkDir(secretDir, path.join(webClone(), "site"));
+
+    const again = await slots("up", "3", "--branch", "feature/links");
+
+    expect(again.code, describeResult(again)).toBe(1);
+    expect(again.stderr).toMatch(/symlink/);
+    // up stopped before compose: the service container was not recreated
+    expect(containers(3, "web")).toEqual(webBefore);
+    expect(
+      await ok(run("docker", ["inspect", "--format", "{{.Id}}", webBefore[0] as string])),
+    ).toBe(idBefore);
+    expect(readFileSync(path.join(secretDir, "index.html"), "utf8")).toBe("<h1>host secret</h1>");
+  });
+
+  it("removes the slot without touching what the links point to", async () => {
+    await slots("down", "3", "--force");
+    expect(readFileSync(path.join(outside(), "keep.txt"), "utf8")).toBe("keep");
+  });
+});
