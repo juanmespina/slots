@@ -382,10 +382,12 @@ async function upUnlocked(
 
   const slotRepos = config.repos.map((repo) => {
     const environment = environments.get(repo.name);
+    const slotPath = slotPaths.repoDirs[repo.name] as string;
     return {
       name: repo.name,
       sourcePath: repo.path,
-      slotPath: slotPaths.repoDirs[repo.name] as string,
+      slotPath,
+      hasGit: existsSync(path.join(slotPath, ".git")),
       ...(environment ? { environment } : {}),
     };
   });

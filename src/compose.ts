@@ -17,6 +17,8 @@ export interface SlotRepo {
   sourcePath: string;
   /** Path of this slot's clone, or of the worktree the slot uses directly. */
   slotPath: string;
+  /** True when `slotPath/.git` exists; only then do bind mounts of the repo get a read-only `.git`. */
+  hasGit?: boolean;
   /**
    * Values for the `environment` of every service that builds from or bind-mounts a path
    * inside this repo. Set for worktree repos, where slots never writes a `.env` file.
@@ -126,14 +128,47 @@ function mapBuild(service: Json, repos: SlotRepo[]): void {
   }
 }
 
+// A container that could write `.git` could make host git run commands (config, hooks, a
+// worktree's `.git` file pointing elsewhere), so it gets `.git` read-only on top of the mount.
+function readOnlyGitMounts(bind: Json, repos: SlotRepo[]): Json[] {
+  const { source, target } = bind;
+  if (typeof source !== "string" || typeof target !== "string") return [];
+  const extra: Json[] = [];
+  for (const repo of repos) {
+    if (!repo.hasGit) continue;
+    const inside = relativeInside(repo.slotPath, source);
+    if (inside?.[0] === ".git") {
+      bind.read_only = true;
+      continue;
+    }
+    // the mount shows the repo root (source is the root or a parent of it); a subfolder does not
+    const below = inside
+      ? inside.length === 0
+        ? []
+        : null
+      : relativeInside(source, repo.slotPath);
+    if (!below) continue;
+    extra.push({
+      type: "bind",
+      source: flavorOf(repo.slotPath).join(repo.slotPath, ".git"),
+      target: path.posix.join(target, ...below, ".git"),
+      read_only: true,
+    });
+  }
+  return extra;
+}
+
 function mapVolumes(service: Json, repos: SlotRepo[]): void {
   if (!Array.isArray(service.volumes)) return;
+  const extra: Json[] = [];
   for (const volume of service.volumes) {
     const object = asObject(volume);
     if (object?.type === "bind" && typeof object.source === "string") {
       object.source = mapPath(object.source, repos);
+      extra.push(...readOnlyGitMounts(object, repos));
     }
   }
+  service.volumes.push(...extra);
 }
 
 function mapWatch(service: Json, repos: SlotRepo[]): void {
