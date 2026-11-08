@@ -4,7 +4,12 @@ import path from "node:path";
 import { capture } from "./process.ts";
 import { assertNoSymlinks } from "./safefs.ts";
 
-const hostGit = (cwd: string, ...args: string[]) => capture("git", args, { cwd });
+// A container can write to the clone's .git, so hooks and fsmonitor set there must not run on the
+// host. Git for Windows maps /dev/null to NUL, so one value works everywhere.
+const hostGit = (cwd: string, ...args: string[]) =>
+  capture("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], {
+    cwd,
+  });
 
 async function hostGitOrNull(cwd: string, ...args: string[]): Promise<string | null> {
   try {

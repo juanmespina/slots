@@ -96,6 +96,29 @@ describe("cloneRepo", () => {
   });
 });
 
+describe("host git in a clone a container could write to", () => {
+  it("does not run hooks or an fsmonitor command planted in the clone", async () => {
+    await cloneRepo(main, slotDir);
+    const hookMarker = path.join(root, "hook-ran");
+    const monitorMarker = path.join(root, "fsmonitor-ran");
+    const hook = path.join(slotDir, ".git", "hooks", "post-checkout");
+    writeFileSync(hook, `#!/bin/sh\necho x > "${hookMarker.replaceAll("\\", "/")}"\n`, {
+      mode: 0o755,
+    });
+    git(
+      slotDir,
+      "config",
+      "core.fsmonitor",
+      `echo x > "${monitorMarker.replaceAll("\\", "/")}"; exit 1`,
+    );
+
+    await checkoutBranch(slotDir, main, "feature/x", "develop");
+
+    expect(existsSync(hookMarker)).toBe(false);
+    expect(existsSync(monitorMarker)).toBe(false);
+  });
+});
+
 describe("checkoutBranch", () => {
   it("creates a missing branch from origin/branchFrom", async () => {
     await cloneRepo(main, slotDir);
