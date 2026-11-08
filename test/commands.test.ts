@@ -531,6 +531,23 @@ describe("stop and start", () => {
     await expect(start(context(), 1)).rejects.toThrow("slot 1 has no containers; run 'slots up 1'");
   });
 
+  it("start refuses when a bind path inside a clone is now a link", async () => {
+    const clone = path.join(slotRoot(), "api");
+    const outside = path.join(dir, "outside");
+    mkdirSync(path.join(clone, ".git"), { recursive: true });
+    mkdirSync(outside);
+    const source = path.join(clone, "src");
+    symlinkSync(outside, source, process.platform === "win32" ? "junction" : "dir");
+    writeFileSync(
+      path.join(slotRoot(), "compose.json"),
+      JSON.stringify({
+        services: { api: { volumes: [{ type: "bind", source, target: "/app" }] } },
+      }),
+    );
+
+    await expect(start(context(), 1)).rejects.toThrow(/symlink/);
+  });
+
   it("start reports a corrupt compose.json as a SlotsError", async () => {
     mkdirSync(slotRoot(), { recursive: true });
     writeFileSync(path.join(slotRoot(), "compose.json"), '{"services": ');
