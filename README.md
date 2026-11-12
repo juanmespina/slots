@@ -13,6 +13,8 @@ You edit the code in each slot's clone folder like a normal checkout, with your 
 
 Because a service container can write into the clone it mounts, `slots` still refuses symlinks and junctions inside a clone before it reads, writes or mounts a path there (see "Links inside a clone").
 
+Containers see the `.git` of a clone or worktree read-only (`slots` adds a read-only bind mount of it on top of every mount that contains the repo root), so Git inside a container can read but not commit, and a container cannot plant Git config or hooks that host Git would run.
+
 Your original compose file is not changed. `slots` reads the resolved model from `docker compose config --format json`, rewrites it for the slot and writes a full compose file per slot.
 
 ## Requirements
