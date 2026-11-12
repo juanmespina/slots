@@ -382,10 +382,12 @@ async function upUnlocked(
 
   const slotRepos = config.repos.map((repo) => {
     const environment = environments.get(repo.name);
+    const slotPath = slotPaths.repoDirs[repo.name] as string;
     return {
       name: repo.name,
       sourcePath: repo.path,
-      slotPath: slotPaths.repoDirs[repo.name] as string,
+      slotPath,
+      hasGit: existsSync(path.join(slotPath, ".git")),
       ...(environment ? { environment } : {}),
     };
   });
@@ -412,6 +414,8 @@ async function upUnlocked(
     console.log(`[${repo.name}] branch ${branch} (${result})`);
   }
 
+  // running containers may have created a link since the first check
+  assertCloneLinksSafe(slotModel, slotRepos);
   await stream(
     ...compose(slotPaths.project, slotPaths.composeFile, ["up", "-d", "--build", ...services]),
     {
@@ -691,6 +695,21 @@ function assertCloneLinksSafe(model: ComposeModel, repos: SlotRepo[]): void {
   for (const entry of clonePaths(model, repos)) assertNoSymlinks(entry.root, entry.path);
 }
 
+function assertSlotLinksSafe(
+  config: Config,
+  slotPaths: ReturnType<typeof paths>,
+  model: ComposeModel,
+): void {
+  assertCloneLinksSafe(
+    model,
+    config.repos.map((repo) => ({
+      name: repo.name,
+      sourcePath: repo.path,
+      slotPath: slotPaths.repoDirs[repo.name] as string,
+    })),
+  );
+}
+
 // null when `up` never wrote the compose file
 function readSlotModel(composeFile: string, slot: number): ComposeModel | null {
   if (!existsSync(composeFile)) return null;
@@ -712,14 +731,7 @@ export async function watch(context: CommandContext, slot: number): Promise<void
   const slotPaths = paths(context.config, slot, state);
   const model = readSlotModel(slotPaths.composeFile, slot);
   if (!model) throw new SlotsError(`slot ${slot} has no compose file; run 'slots up' first`);
-  assertCloneLinksSafe(
-    model,
-    context.config.repos.map((repo) => ({
-      name: repo.name,
-      sourcePath: repo.path,
-      slotPath: slotPaths.repoDirs[repo.name] as string,
-    })),
-  );
+  assertSlotLinksSafe(context.config, slotPaths, model);
   await stream(...compose(slotPaths.project, slotPaths.composeFile, ["watch"]), {
     cwd: slotPaths.root,
   });
@@ -744,9 +756,11 @@ async function stopUnlocked(context: CommandContext, slot: number): Promise<void
 export const start = locked(startUnlocked);
 
 async function startUnlocked(context: CommandContext, slot: number): Promise<void> {
-  const slotPaths = paths(context.config, slot, null);
+  const state = readState(paths(context.config, slot, null).root, slot);
+  const slotPaths = paths(context.config, slot, state);
   const model = readSlotModel(slotPaths.composeFile, slot);
   if (!model) throw neverBroughtUp(slot);
+  assertSlotLinksSafe(context.config, slotPaths, model);
   const states = await serviceStates(slotPaths.project);
   if (states.size === 0) {
     throw new SlotsError(`slot ${slot} has no containers; run 'slots up ${slot}'`);

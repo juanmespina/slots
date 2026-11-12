@@ -529,3 +529,77 @@ describe("findSharedResources", () => {
     expect(warnings).toHaveLength(1);
   });
 });
+
+describe("read-only .git", () => {
+  const slotRoot = "/home/dev/.slots/demo/2";
+  const gitMount = (name: string, target: string) => ({
+    type: "bind",
+    source: `${slotRoot}/${name}/.git`,
+    target,
+    read_only: true,
+  });
+  const withMounts = (mounts: Record<string, unknown>[]): ComposeModel => ({
+    services: { app: { image: "x", volumes: mounts } },
+  });
+  const gitOptions = (hasGit = true) =>
+    options({
+      repos: [
+        {
+          name: "worker",
+          sourcePath: win(sourceRoot, repoNames.worker),
+          slotPath: `${slotRoot}/worker`,
+          hasGit,
+        },
+      ],
+    });
+  const mounts = (model: ComposeModel) => service(model, "app").volumes;
+
+  it("adds a read-only .git when the repo root is mounted", () => {
+    const model = withMounts([
+      { type: "bind", source: win(sourceRoot, repoNames.worker), target: "/app" },
+    ]);
+    expect(mounts(toSlotCompose(model, gitOptions()))).toEqual([
+      { type: "bind", source: `${slotRoot}/worker`, target: "/app" },
+      gitMount("worker", "/app/.git"),
+    ]);
+  });
+
+  it("nests the target when a parent folder of the repo is mounted", () => {
+    const model = withMounts([{ type: "bind", source: slotRoot, target: "/work" }]);
+    expect(mounts(toSlotCompose(model, gitOptions()))).toEqual([
+      { type: "bind", source: slotRoot, target: "/work" },
+      gitMount("worker", "/work/worker/.git"),
+    ]);
+  });
+
+  it("adds nothing for a subfolder of the repo", () => {
+    const model = withMounts([
+      { type: "bind", source: win(sourceRoot, repoNames.worker, "app"), target: "/app" },
+    ]);
+    expect(mounts(toSlotCompose(model, gitOptions()))).toHaveLength(1);
+  });
+
+  it("adds a read-only .git for a worktree, where .git is a file", () => {
+    const model = withMounts([
+      { type: "bind", source: win(sourceRoot, repoNames.worker), target: "/" },
+    ]);
+    const result = toSlotCompose(model, gitOptions());
+    expect(mounts(result)[1]).toEqual(gitMount("worker", "/.git"));
+  });
+
+  it("adds nothing when .git does not exist", () => {
+    const model = withMounts([
+      { type: "bind", source: win(sourceRoot, repoNames.worker), target: "/app" },
+    ]);
+    expect(mounts(toSlotCompose(model, gitOptions(false)))).toHaveLength(1);
+  });
+
+  it("makes a mount inside .git read-only", () => {
+    const model = withMounts([
+      { type: "bind", source: win(sourceRoot, repoNames.worker, ".git", "hooks"), target: "/h" },
+    ]);
+    expect(mounts(toSlotCompose(model, gitOptions()))).toEqual([
+      { type: "bind", source: `${slotRoot}/worker/.git/hooks`, target: "/h", read_only: true },
+    ]);
+  });
+});
