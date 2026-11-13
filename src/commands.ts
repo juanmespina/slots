@@ -6,6 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
+  buildReadAllowances,
   clonePaths,
   findSharedResources,
   publishedPorts,
@@ -85,6 +86,8 @@ function paths(config: Config, slot: number, state: SlotState | null) {
     ),
   };
 }
+
+const COMPOSE_BAKE_OFF = { ...process.env, COMPOSE_BAKE: "false" };
 
 const templateContext = (
   config: Config,
@@ -285,8 +288,13 @@ function warnShiftedPorts(
   model: ComposeModel,
   slot: number,
   repoDirs: Record<string, string>,
+  only: Set<string> | null,
 ): void {
-  const ports = new Set(publishedPorts(model).map((entry) => entry.port));
+  const ports = new Set(
+    publishedPorts(model)
+      .filter((entry) => !only || only.has(entry.service))
+      .map((entry) => entry.port),
+  );
   for (const repo of config.repos) {
     const skip = new Set(Object.keys(repo.env.set));
     for (const file of repo.env.copy) {
@@ -322,10 +330,10 @@ async function upUnlocked(
   // Read-only, and read first so a wrong service name fails before any clone or write.
   const model = await mainComposeModel(config);
   const starting = servicesToStart(model, services);
-  // ponytail: checks the whole model, also services that `up` was not asked to start
   const shared = findSharedResources(
     model,
     config.repos.map((repo) => repo.path),
+    starting,
   );
   for (const warning of shared.warnings) console.warn(warning);
   if (shared.errors.length > 0) {
@@ -372,13 +380,13 @@ async function upUnlocked(
     }
     if (!existsSync(path.join(dir, ".git"))) {
       console.log(`[${repo.name}] cloning ${repo.path}`);
-      await cloneRepo(repo.path, dir);
+      await cloneRepo(repo.path, dir, [branch as string, repo.branchFrom]);
     }
     await copyEnvFiles(repo.path, dir, repo.env.copy);
     await setEnvValues(dir, repo.env.set, templates);
   }
 
-  warnShiftedPorts(config, model, slot, slotPaths.repoDirs);
+  warnShiftedPorts(config, model, slot, slotPaths.repoDirs, starting);
 
   const slotRepos = config.repos.map((repo) => {
     const environment = environments.get(repo.name);
@@ -416,14 +424,22 @@ async function upUnlocked(
 
   // running containers may have created a link since the first check
   assertCloneLinksSafe(slotModel, slotRepos);
-  await stream(
-    ...compose(slotPaths.project, slotPaths.composeFile, ["up", "-d", "--build", ...services]),
-    {
-      cwd: slotPaths.root,
-    },
-  );
+  try {
+    // bake refuses a dockerfile outside its build context and `compose build` cannot pass
+    // buildx's --allow; the classic builder has no such restriction
+    const bakeOff = buildReadAllowances(slotModel).length > 0;
+    await stream(
+      ...compose(slotPaths.project, slotPaths.composeFile, ["up", "-d", "--build", ...services]),
+      { cwd: slotPaths.root, ...(bakeOff ? { env: COMPOSE_BAKE_OFF } : {}) },
+    );
 
-  await waitUntilHealthy(slotPaths, slotModel, starting);
+    await waitUntilHealthy(slotPaths, slotModel, starting);
+  } catch (error) {
+    console.log(`\nslot ${slot} did not come up. Its folders and ports:`);
+    for (const [name, dir] of Object.entries(slotPaths.repoDirs)) console.log(`  ${name}: ${dir}`);
+    for (const line of describePorts(slotModel, starting)) console.log(`  ${line}`);
+    throw error;
+  }
 
   for (const hook of config.hooks.onUp) {
     await shell(renderTemplate(hook, templates, shellQuote), { cwd: slotPaths.root });
@@ -790,13 +806,11 @@ async function worktreeLabel(dir: string): Promise<string> {
   return `worktree ${dir} (${branch})`;
 }
 
-function branchLabel(dir: string): string {
-  if (!existsSync(path.join(dir, ".git"))) return "missing";
-  try {
-    return readHeadBranch(dir) ?? "(detached)";
-  } catch {
-    return "unknown";
+async function branchLabel(dir: string): Promise<string> {
+  if (!existsSync(path.join(dir, ".git", "HEAD"))) {
+    return existsSync(path.join(dir, ".git")) ? "unknown" : "missing";
   }
+  return (await readHeadBranch(dir)) ?? "(detached)";
 }
 
 export async function ls(context: CommandContext): Promise<void> {
@@ -832,12 +846,14 @@ export async function ls(context: CommandContext): Promise<void> {
       console.log(
         worktreeOf(state, name)
           ? `  ${name}: ${await worktreeLabel(dir)}`
-          : `  ${name}: ${branchLabel(dir)}  ${dir}`,
+          : `  ${name}: ${await branchLabel(dir)}  ${dir}`,
       );
     }
     if (existsSync(slotPaths.composeFile)) {
       const model = JSON.parse(await readFile(slotPaths.composeFile, "utf8")) as ComposeModel;
-      for (const line of describePorts(model)) console.log(`  ${line}`);
+      // services that never had a container keep their port hidden: it was never bound
+      const created = new Set((await serviceStates(slotPaths.project)).keys());
+      for (const line of describePorts(model, created)) console.log(`  ${line}`);
     }
   }
 }
@@ -951,14 +967,16 @@ export async function showContext(config: Config, slot: number): Promise<void> {
   for (const [name, dir] of Object.entries(slotPaths.repoDirs)) {
     const label = worktreeOf(state, name)
       ? await worktreeLabel(dir)
-      : `clone ${dir} (${branchLabel(dir)})`;
+      : `clone ${dir} (${await branchLabel(dir)})`;
     console.log(`  ${name}: ${label}`);
   }
 
   const states = await serviceStates(slotPaths.project);
   console.log("services:");
   for (const [name, service] of Object.entries(model.services)) {
-    console.log(`  ${name}: ${states.get(name) ?? "not created"}`);
+    const state = states.get(name);
+    console.log(`  ${name}: ${state ?? "not created"}`);
+    if (!state) continue;
     for (const port of servicePorts(service)) {
       const host = port.published ? `localhost:${String(port.published)}` : "not published";
       console.log(`    host ${host}, other containers ${name}:${String(port.target)}`);

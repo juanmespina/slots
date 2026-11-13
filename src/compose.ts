@@ -378,6 +378,25 @@ export function clonePaths(
 }
 
 /**
+ * Dockerfiles that lie outside their build context (returned folders hold them). Docker's
+ * bake builder refuses to read them, so the caller falls back to the classic builder.
+ */
+export function buildReadAllowances(model: ComposeModel): string[] {
+  const dirs = new Set<string>();
+  for (const service of Object.values(model.services)) {
+    const build = asObject(service.build);
+    if (!build) continue;
+    const { context, dockerfile } = build;
+    if (typeof context !== "string" || typeof dockerfile !== "string") continue;
+    if (!isAbsolute(context) || !isAbsolute(dockerfile)) continue;
+    if (relativeInside(context, dockerfile) === null) {
+      dirs.add(flavorOf(dockerfile).dirname(dockerfile));
+    }
+  }
+  return [...dirs];
+}
+
+/**
  * What in the main model makes slots share state or break port shifting. `errors` stop `up`;
  * `warnings` only get printed. `sourcePaths` are the main checkouts: a bind mount inside one is
  * mapped to the slot's copy, any other host path is shared by every slot.
@@ -386,10 +405,12 @@ export function clonePaths(
 export function findSharedResources(
   model: ComposeModel,
   sourcePaths: string[],
+  only: Set<string> | null = null,
 ): { errors: string[]; warnings: string[] } {
   const errors: string[] = [];
   const warnings: string[] = [];
   for (const [name, service] of Object.entries(model.services)) {
+    if (only && !only.has(name)) continue;
     for (const key of ["network_mode", "pid", "ipc"]) {
       if (service[key] === "host") {
         errors.push(`service '${name}': ${key}: host is not isolated (ports cannot be shifted)`);

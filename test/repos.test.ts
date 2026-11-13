@@ -81,11 +81,21 @@ describe("cloneRepo", () => {
     );
   });
 
-  it("mirrors the remote-tracking refs of the main checkout and drops local branches", async () => {
-    await cloneRepo(main, slotDir);
+  it("mirrors the named remote-tracking refs of the main checkout and drops local branches", async () => {
+    await cloneRepo(main, slotDir, ["develop"]);
     expect(git(slotDir, "rev-parse", "origin/develop")).toBe(originDevelop);
     expect(git(slotDir, "for-each-ref", "refs/heads")).toBe("");
-    expect(readHeadBranch(slotDir)).toBeNull();
+    expect(await readHeadBranch(slotDir)).toBeNull();
+  });
+
+  it("does not mirror remote branches it was not asked for", async () => {
+    // remote branches that differ only by case cannot be materialized on Windows;
+    // mirroring only what the slot needs avoids copying them
+    git(main, "push", "origin", "develop:refs/heads/feature/extra");
+    await cloneRepo(main, slotDir, ["develop"]);
+    const mirrored = git(slotDir, "for-each-ref", "--format=%(refname)", "refs/remotes/origin");
+    expect(mirrored).toContain("refs/remotes/origin/develop");
+    expect(mirrored).not.toContain("feature/extra");
   });
 
   it("keeps the main checkout as origin when it has no remote of its own", async () => {
@@ -121,11 +131,11 @@ describe("host git in a clone a container could write to", () => {
 
 describe("checkoutBranch", () => {
   it("creates a missing branch from origin/branchFrom", async () => {
-    await cloneRepo(main, slotDir);
+    await cloneRepo(main, slotDir, ["develop"]);
     const result = await checkoutBranch(slotDir, main, "feature/x", "develop");
 
     expect(result).toBe("created");
-    expect(readHeadBranch(slotDir)).toBe("feature/x");
+    expect(await readHeadBranch(slotDir)).toBe("feature/x");
     expect(git(slotDir, "rev-parse", "HEAD")).toBe(originDevelop);
   });
 
@@ -159,12 +169,12 @@ describe("checkoutBranch", () => {
   it("reuses a branch that exists only on origin", async () => {
     git(main, "branch", "feature/remote", "develop");
     git(main, "push", "origin", "feature/remote");
-    await cloneRepo(main, slotDir);
+    await cloneRepo(main, slotDir, ["feature/remote"]);
 
     const result = await checkoutBranch(slotDir, main, "feature/remote", "develop");
 
     expect(result).toBe("reused");
-    expect(readHeadBranch(slotDir)).toBe("feature/remote");
+    expect(await readHeadBranch(slotDir)).toBe("feature/remote");
   });
 
   it("fails clearly when branchFrom does not exist", async () => {
@@ -192,13 +202,13 @@ describe("isDirty", () => {
 
 describe("unpushedCommits", () => {
   it("is empty for a new branch without commits, even if main has unpushed work", async () => {
-    await cloneRepo(main, slotDir);
+    await cloneRepo(main, slotDir, ["develop"]);
     await checkoutBranch(slotDir, main, "feature/x", "develop");
     expect(await unpushedCommits(slotDir)).toEqual([]);
   });
 
   it("lists commits of a branch that has no upstream", async () => {
-    await cloneRepo(main, slotDir);
+    await cloneRepo(main, slotDir, ["develop"]);
     await checkoutBranch(slotDir, main, "feature/x", "develop");
     commit(slotDir, "work.txt", "slot work");
     const unpushed = await unpushedCommits(slotDir);
@@ -272,7 +282,7 @@ describe("clone isolation and branch reuse", () => {
   });
 
   it("counts only commits that no remote-tracking ref contains", async () => {
-    await cloneRepo(main, slotDir);
+    await cloneRepo(main, slotDir, ["develop"]);
     await checkoutBranch(slotDir, main, "feature/x", "develop");
     commit(slotDir, "work.txt", "slot work");
     expect(await unpushedCommits(slotDir)).toHaveLength(1);
@@ -286,10 +296,10 @@ describe("clone isolation and branch reuse", () => {
 });
 
 describe("readHeadBranch", () => {
-  it("reads the branch from .git/HEAD and returns null when detached", async () => {
+  it("returns the branch HEAD points at and null when detached", async () => {
     await cloneRepo(main, slotDir);
-    expect(readHeadBranch(slotDir)).toBeNull();
+    expect(await readHeadBranch(slotDir)).toBeNull();
     await checkoutBranch(slotDir, main, "feature/a/b", "develop");
-    expect(readHeadBranch(slotDir)).toBe("feature/a/b");
+    expect(await readHeadBranch(slotDir)).toBe("feature/a/b");
   });
 });
