@@ -87,7 +87,7 @@ function paths(config: Config, slot: number, state: SlotState | null) {
   };
 }
 
-const COMPOSE_BAKE_OFF = { ...process.env, COMPOSE_BAKE: "false" };
+const BAKE_ENTITLEMENTS_OFF = { ...process.env, BUILDX_BAKE_ENTITLEMENTS_FS: "0" };
 
 const templateContext = (
   config: Config,
@@ -425,12 +425,12 @@ async function upUnlocked(
   // running containers may have created a link since the first check
   assertCloneLinksSafe(slotModel, slotRepos);
   try {
-    // bake refuses a dockerfile outside its build context and `compose build` cannot pass
-    // buildx's --allow; the classic builder has no such restriction
+    // bake refuses paths it was not granted (a dockerfile outside the build context);
+    // slots.yaml is trusted input, so the entitlement check is disabled for those builds
     const bakeOff = buildReadAllowances(slotModel).length > 0;
     await stream(
       ...compose(slotPaths.project, slotPaths.composeFile, ["up", "-d", "--build", ...services]),
-      { cwd: slotPaths.root, ...(bakeOff ? { env: COMPOSE_BAKE_OFF } : {}) },
+      { cwd: slotPaths.root, ...(bakeOff ? { env: BAKE_ENTITLEMENTS_OFF } : {}) },
     );
 
     await waitUntilHealthy(slotPaths, slotModel, starting);
