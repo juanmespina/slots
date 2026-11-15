@@ -12,6 +12,7 @@ import {
   SlotsError,
 } from "./commands.ts";
 import { loadConfig } from "./config.ts";
+import { doctor, ensurePrerequisites } from "./preflight.ts";
 
 const USAGE = `Usage: slots <command> [slot] [options]
 
@@ -31,6 +32,7 @@ Commands:
   context [slot]              print how to run and test a slot; without a slot,
                               the slot that contains the current folder
   watch <slot>                run 'docker compose watch' for the slot
+  doctor                      check that slots' prerequisites are installed
 
 Options:
   --config <file>       slots.yaml to use (default: ./slots.yaml; for
@@ -63,6 +65,15 @@ async function main(): Promise<void> {
   if (command !== "up" && extra.length > 0) {
     throw new SlotsError(`unexpected argument '${extra[0]}'`);
   }
+  if (command === "doctor") {
+    if (!(await doctor())) process.exitCode = 1;
+    return;
+  }
+  const commands = new Set(["up", "down", "stop", "start", "watch", "ls", "context"]);
+  if (!commands.has(command)) {
+    throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`);
+  }
+  await ensurePrerequisites();
 
   const slotNumber = (value: string) => {
     if (!/^[0-9]+$/.test(value)) throw new SlotsError(`'${value}' is not a slot number`);
