@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ComposeError,
+  buildReadAllowances,
   clonePaths,
   findSharedResources,
   toSlotCompose,
@@ -601,5 +602,37 @@ describe("read-only .git", () => {
     expect(mounts(toSlotCompose(model, gitOptions()))).toEqual([
       { type: "bind", source: `${slotRoot}/worker/.git/hooks`, target: "/h", read_only: true },
     ]);
+  });
+});
+
+describe("buildReadAllowances", () => {
+  it("returns the folder of a dockerfile outside its build context", () => {
+    const model: ComposeModel = {
+      services: {
+        api: {
+          build: {
+            context: win("C:", "src", "demo", "api"),
+            dockerfile: win("C:", "src", "demo", "docker", "Dockerfile.api"),
+          },
+        },
+        web: {
+          build: {
+            context: "/srv/web",
+            dockerfile: "/srv/web/Dockerfile",
+          },
+        },
+      },
+    };
+    expect(buildReadAllowances(model)).toEqual([win("C:", "src", "demo", "docker")]);
+  });
+
+  it("ignores services without a build and relative paths", () => {
+    const model: ComposeModel = {
+      services: {
+        app: { image: "x" },
+        job: { build: { context: "/srv", dockerfile: "docker/Dockerfile" } },
+      },
+    };
+    expect(buildReadAllowances(model)).toEqual([]);
   });
 });

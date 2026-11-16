@@ -406,8 +406,9 @@ describe("ls with a damaged clone", () => {
     const ctx = context();
     const slotRoot = path.join(dir, "slots", "unit", "1");
     mkdirSync(path.join(slotRoot, "api", ".git"), { recursive: true });
-    mkdirSync(path.join(slotRoot, "web", ".git"), { recursive: true });
-    writeFileSync(path.join(slotRoot, "web", ".git", "HEAD"), "ref: refs/heads/ok\n");
+    const ok = path.join(slotRoot, "web");
+    mkdirSync(ok, { recursive: true });
+    execFileSync("git", ["init", "-b", "ok"], { cwd: ok, stdio: "ignore" });
     const lines: string[] = [];
     vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
 
