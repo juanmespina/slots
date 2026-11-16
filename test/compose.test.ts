@@ -1,3 +1,4 @@
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   ComposeError,
@@ -209,10 +210,27 @@ describe("toSlotCompose", () => {
     ]);
   });
 
-  it("resolves a dockerfile outside every repo to its original absolute path", () => {
+  // compose watch joins '<context>/<dockerfile>.dockerignore', so the dockerfile stays
+  // relative to the build context; a mixed-flavor pair keeps its absolute dockerfile
+  it("keeps a dockerfile outside every repo reachable from the build context", () => {
     const result = toSlotCompose(fixture, options());
-    expect(service(result, "api").build.dockerfile).toBe(
-      win(sourceRoot, "docker", "dev", "Dockerfile.api"),
+    const build = service(result, "api").build;
+    expect(build.dockerfile).toBe(win(sourceRoot, "docker", "dev", "Dockerfile.api"));
+  });
+
+  it("relativizes a dockerfile to its build context when flavors match", () => {
+    const model: ComposeModel = {
+      services: {
+        api: {
+          build: { context: "/slots/2/api", dockerfile: "/srv/main/docker/Dockerfile.api" },
+        },
+      },
+    };
+    const result = toSlotCompose(model, options({ repos: [] }));
+    const build = service(result, "api").build;
+    expect(build.dockerfile).toBe("../../../srv/main/docker/Dockerfile.api");
+    expect(path.posix.resolve(build.context, build.dockerfile)).toBe(
+      "/srv/main/docker/Dockerfile.api",
     );
   });
 
@@ -220,9 +238,7 @@ describe("toSlotCompose", () => {
     const model = structuredClone(fixture);
     service(model, "api").build.dockerfile = "docker/Dockerfile";
     const result = toSlotCompose(model, options());
-    expect(service(result, "api").build.dockerfile).toBe(
-      "/home/dev/.slots/demo/2/api/docker/Dockerfile",
-    );
+    expect(service(result, "api").build.dockerfile).toBe("docker/Dockerfile");
   });
 
   it("does not map paths of a repo whose name only shares a prefix", () => {
@@ -301,7 +317,7 @@ describe("toSlotCompose", () => {
     );
     expect(service(result, "web").build).toEqual({
       context: "/slots/2/api",
-      dockerfile: "/srv/main/docker/Dockerfile",
+      dockerfile: "../../../srv/main/docker/Dockerfile",
     });
   });
 

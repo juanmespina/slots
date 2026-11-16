@@ -119,6 +119,17 @@ function mapBuild(service: Json, repos: SlotRepo[]): void {
     build.dockerfile = mapPath(absolute, repos);
   }
   if (originalContext) build.context = mapPath(originalContext, repos);
+  // compose watch resolves '<context>/<dockerfile>.dockerignore' and only works with a
+  // relative dockerfile; absolute paths make it concatenate two host paths
+  if (
+    typeof build.dockerfile === "string" &&
+    typeof build.context === "string" &&
+    isAbsolute(build.context) &&
+    isAbsolute(build.dockerfile) &&
+    flavorOf(build.context) === flavorOf(build.dockerfile)
+  ) {
+    build.dockerfile = flavorOf(build.context).relative(build.context, build.dockerfile);
+  }
 
   const extra = asObject(build.additional_contexts);
   if (extra) {
@@ -351,7 +362,16 @@ export function clonePaths(
     const build = asObject(service.build);
     if (build) {
       add(build.context);
-      add(build.dockerfile);
+      if (
+        typeof build.dockerfile === "string" &&
+        typeof build.context === "string" &&
+        isAbsolute(build.context) &&
+        !isAbsolute(build.dockerfile)
+      ) {
+        add(flavorOf(build.context).resolve(build.context, build.dockerfile));
+      } else {
+        add(build.dockerfile);
+      }
       Object.values(asObject(build.additional_contexts) ?? {}).forEach(add);
     }
     for (const volume of Array.isArray(service.volumes) ? service.volumes : []) {
@@ -388,9 +408,12 @@ export function buildReadAllowances(model: ComposeModel): string[] {
     if (!build) continue;
     const { context, dockerfile } = build;
     if (typeof context !== "string" || typeof dockerfile !== "string") continue;
-    if (!isAbsolute(context) || !isAbsolute(dockerfile)) continue;
-    if (relativeInside(context, dockerfile) === null) {
-      dirs.add(flavorOf(dockerfile).dirname(dockerfile));
+    if (!isAbsolute(context)) continue;
+    const resolved = isAbsolute(dockerfile)
+      ? dockerfile
+      : flavorOf(context).resolve(context, dockerfile);
+    if (relativeInside(context, resolved) === null) {
+      dirs.add(flavorOf(resolved).dirname(resolved));
     }
   }
   return [...dirs];
