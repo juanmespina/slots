@@ -28,7 +28,7 @@ Verified platforms: Windows 11 with Docker Desktop. Linux: the unit and end-to-e
 ```sh
 pnpm install
 pnpm build
-pnpm link --global   # puts `slots` on your PATH
+npm install -g .   # puts `slots` on your PATH
 ```
 
 ## Configuration: `slots.yaml`

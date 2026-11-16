@@ -1,8 +1,5 @@
-import { readFileSync } from "node:fs";
 import { rename, rm } from "node:fs/promises";
-import path from "node:path";
 import { capture } from "./process.ts";
-import { assertNoSymlinks } from "./safefs.ts";
 
 // A container can write to the clone's .git, so hooks and fsmonitor set there must not run on the
 // host. Git for Windows maps /dev/null to NUL, so one value works everywhere.
@@ -34,10 +31,16 @@ async function refExists(dir: string, ref: string): Promise<boolean> {
  * checkout has an `origin`, the clone gets the same URL and `origin/*` refs (its view
  * of the real remote); otherwise `origin` stays the main checkout itself. Local
  * branches of the main checkout are not kept (HEAD is left detached), so only slot work
- * counts as unpushed. The clone is built next to `dest` and renamed, so a failure
+ * counts as unpushed. Only the remote branches in `mirror` are copied: copying all of
+ * `origin/*` fails on Windows when two names differ only by case, and can take a while
+ * on a big repository. The clone is built next to `dest` and renamed, so a failure
  * never leaves a half-configured clone behind.
  */
-export async function cloneRepo(source: string, dest: string): Promise<void> {
+export async function cloneRepo(
+  source: string,
+  dest: string,
+  mirror: string[] = [],
+): Promise<void> {
   const partial = `${dest}.partial`;
   await removeClone(partial);
   await capture("git", ["clone", "--local", "--no-hardlinks", source, partial]);
@@ -62,13 +65,17 @@ export async function cloneRepo(source: string, dest: string): Promise<void> {
       .filter(Boolean);
     for (const ref of stale) await hostGit(partial, "update-ref", "-d", ref);
     await hostGit(partial, "remote", "set-url", "origin", originUrl);
-    await hostGit(
-      partial,
-      "fetch",
-      "--no-tags",
-      source,
-      "+refs/remotes/origin/*:refs/remotes/origin/*",
-    );
+    for (const branch of new Set(mirror)) {
+      const ref = `refs/remotes/origin/${branch}`;
+      try {
+        await hostGit(partial, "fetch", "--no-tags", source, `+${ref}:${ref}`);
+      } catch (error) {
+        if (!(error instanceof Error) || !/couldn't find remote ref/.test(error.message)) {
+          throw error;
+        }
+        // the main checkout has no such remote-tracking ref: the branch is created later
+      }
+    }
   }
   await rename(partial, dest);
 }
@@ -114,15 +121,11 @@ async function resolveStartPoint(dir: string, source: string, branchFrom: string
 }
 
 /**
- * Branch name from `.git/HEAD`, or null when HEAD is detached. Reads a plain file;
- * no git process runs in the clone.
+ * Branch name of the clone's HEAD, or null when detached. Asks git rather than reading
+ * `.git/HEAD`: ref backends like reftable do not keep HEAD as a `ref:` text file.
  */
-export function readHeadBranch(cloneDir: string): string | null {
-  const headFile = path.join(cloneDir, ".git", "HEAD");
-  assertNoSymlinks(cloneDir, headFile);
-  const head = readFileSync(headFile, "utf8").trim();
-  const prefix = "ref: refs/heads/";
-  return head.startsWith(prefix) ? head.slice(prefix.length) : null;
+export function readHeadBranch(cloneDir: string): Promise<string | null> {
+  return hostGitOrNull(cloneDir, "symbolic-ref", "--short", "--quiet", "HEAD");
 }
 
 export async function isDirty(dir: string): Promise<boolean> {
