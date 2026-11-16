@@ -748,9 +748,17 @@ export async function watch(context: CommandContext, slot: number): Promise<void
   const model = readSlotModel(slotPaths.composeFile, slot);
   if (!model) throw new SlotsError(`slot ${slot} has no compose file; run 'slots up' first`);
   assertSlotLinksSafe(context.config, slotPaths, model);
-  await stream(...compose(slotPaths.project, slotPaths.composeFile, ["watch"]), {
-    cwd: slotPaths.root,
-  });
+  // watch without names builds and starts every service with a develop section;
+  // --no-up keeps it to the containers that exist
+  const created = [...(await serviceStates(slotPaths.project)).keys()];
+  if (created.length === 0) {
+    throw new SlotsError(`slot ${slot} has no containers; run 'slots up ${slot}'`);
+  }
+  const bakeOff = buildReadAllowances(model).length > 0;
+  await stream(
+    ...compose(slotPaths.project, slotPaths.composeFile, ["watch", "--no-up", ...created]),
+    { cwd: slotPaths.root, ...(bakeOff ? { env: BAKE_ENTITLEMENTS_OFF } : {}) },
+  );
 }
 
 /** Stops the containers of slot `slot`; containers, volumes, clones and worktrees stay. */
@@ -790,7 +798,8 @@ async function startUnlocked(context: CommandContext, slot: number): Promise<voi
   await stream(...compose(slotPaths.project, slotPaths.composeFile, ["start"]), {
     cwd: slotPaths.root,
   });
-  await waitUntilHealthy(slotPaths, model, null);
+  // wait only on services with a container: --wait would create the others
+  await waitUntilHealthy(slotPaths, model, new Set(states.keys()));
 }
 
 interface ComposeProject {
