@@ -204,7 +204,12 @@ beforeAll(async () => {
   compose = replaceAll(
     compose,
     "      - db_data:/var/lib/postgresql/data",
-    `      - db_data:/var/lib/postgresql/data\n    healthcheck:\n      test: ["CMD-SHELL", "pg_isready -U postgres"]\n      interval: 1s`,
+    `      - db_data:/var/lib/postgresql/data\n    healthcheck:\n      test: ["CMD-SHELL", "pg_isready -U postgres"]\n      interval: 1s\n      start_period: 20s`,
+  );
+  compose = replaceAll(
+    compose,
+    "      - ./web/site:/usr/share/nginx/html:ro",
+    `      - ./web/site:/usr/share/nginx/html:ro\n    healthcheck:\n      test: ["CMD-SHELL", "wget -q -O /dev/null 127.0.0.1 || exit 1"]\n      interval: 1s\n      start_period: 10s`,
   );
   writeFileSync(path.join(main, "docker-compose.yml"), compose);
 
@@ -519,6 +524,22 @@ describe("up with a service name", () => {
     expect(up.code).toBe(1);
     expect(up.stderr).toContain("unknown service 'nope' (services: ");
     expect(existsSync(path.join(slotsDir, id, "1"))).toBe(false);
+  });
+
+  // `start` waited for every healthchecked service in the model, which made
+  // compose create and wait on services that were never brought up
+  it("stop and start after a partial up touch only the created services", async () => {
+    const up = await slots("up", "1", "--branch", "feature/partial", "db");
+    expect(up.code, describeResult(up)).toBe(0);
+    expect(containers(1, "web", true)).toEqual([]);
+
+    await ok(slots("stop", "1"));
+    const started = await slots("start", "1");
+
+    expect(started.code, describeResult(started)).toBe(0);
+    expect(containers(1, "web", true)).toEqual([]);
+    await waitForPostgres(1);
+    await ok(slots("down", "1", "--force"));
   });
 });
 

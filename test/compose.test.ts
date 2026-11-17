@@ -234,6 +234,23 @@ describe("toSlotCompose", () => {
     );
   });
 
+  // win32.relative across drives returns the target unchanged, so the dockerfile
+  // stays absolute; compose watch cannot handle it, which is a documented limit
+  it("keeps a dockerfile absolute when it sits on a different Windows drive", () => {
+    const model: ComposeModel = {
+      services: {
+        api: {
+          build: {
+            context: win("C:", "slots", "2", "api"),
+            dockerfile: win("D:", "docker", "Dockerfile"),
+          },
+        },
+      },
+    };
+    const result = toSlotCompose(model, options({ repos: [] }));
+    expect(service(result, "api").build.dockerfile).toBe(win("D:", "docker", "Dockerfile"));
+  });
+
   it("maps a dockerfile that lives inside a repo to the copy", () => {
     const model = structuredClone(fixture);
     service(model, "api").build.dockerfile = "docker/Dockerfile";
@@ -422,6 +439,21 @@ describe("clonePaths", () => {
       "/slots/api/docker/Dockerfile",
       "/slots/api/secret.txt",
       "/slots/api/sub",
+    ]);
+  });
+
+  it("resolves a relative dockerfile against its build context for link checks", () => {
+    const model: ComposeModel = {
+      services: {
+        a: { build: { context: "/slots/api/app", dockerfile: "../docker/Dockerfile" } },
+      },
+    };
+    const found = clonePaths(model, [
+      { name: "api", sourcePath: "/m/api", slotPath: "/slots/api" },
+    ]);
+    expect(found.map((entry) => entry.path).sort()).toEqual([
+      "/slots/api/app",
+      "/slots/api/docker/Dockerfile",
     ]);
   });
 });
@@ -650,5 +682,15 @@ describe("buildReadAllowances", () => {
       },
     };
     expect(buildReadAllowances(model)).toEqual([]);
+  });
+
+  // the generated model writes external dockerfiles relative to the context
+  it("detects an external dockerfile written relative to the context", () => {
+    const model: ComposeModel = {
+      services: {
+        api: { build: { context: "/srv/app/api", dockerfile: "../docker/Dockerfile" } },
+      },
+    };
+    expect(buildReadAllowances(model)).toEqual(["/srv/app/docker"]);
   });
 });
