@@ -53,6 +53,9 @@ repos:
 hooks:
   onUp: [] # shell commands on the host, run after `compose up` (see "Preparing a slot")
   onDown: [] # shell commands on the host, run before `compose down`
+volumes:
+  copy: [] # named volumes to seed from the main stack, or true for all of them
+  from: # project whose volumes are copied; default: the compose project name
 ```
 
 Templates in `env.set` and hooks: `{slot}`, `{port:3800}` (that port in this slot), `{dir:api}` (clone folder of repo `api`; quoted for the shell in hooks). Unknown keys in the file are an error.
@@ -174,7 +177,7 @@ A service container can create symlinks or junctions in a clone it mounts, and D
 - Slots created before this version keep their old restart policy until `slots up` runs again.
 - The link check protects new mounts. A link swapped in after a service container started can be visible to that container on Docker Desktop, which resolves bind paths when it reads them. Services run what is in the clone anyway, as the limit above says.
 
-- Databases outside the compose file are shared between slots unless `onUp`/`onDown` create and drop a copy.
+- `volumes.copy` copies the contents of the main stack's named volumes into the slot's own volumes on `slots up`, so a database or upload store starts with the same data instead of an empty volume. A slot volume that already holds data is kept and a warning is printed. The copy is a plain file copy: seed while the source stack is stopped, or expect the database's crash recovery to run on first start. External volumes (`external: true`) are still refused, and databases outside the compose file stay shared unless `onUp`/`onDown` create and drop a copy.
 - The slot lock is a pid file, not an operating system lock: a process id reused by an unrelated program keeps a stale lock alive (delete the `.lock` file), and two commands that find the same stale lock at the same moment can both take it.
 - On Windows the generated `compose.json` cannot be restricted with a file mode; the permissions of your user profile apply.
 

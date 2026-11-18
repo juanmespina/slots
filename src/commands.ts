@@ -424,6 +424,7 @@ async function upUnlocked(
 
   // running containers may have created a link since the first check
   assertCloneLinksSafe(slotModel, slotRepos);
+  await seedVolumes(slotPaths.project, slotModel, config.volumes, model.name);
   try {
     // bake refuses paths it was not granted (a dockerfile outside the build context);
     // slots.yaml is trusted input, so the entitlement check is disabled for those builds
@@ -448,6 +449,65 @@ async function upUnlocked(
   console.log(`\nSlot ${slot} is up. Work in these folders and push with git:`);
   for (const [name, dir] of Object.entries(slotPaths.repoDirs)) console.log(`  ${name}: ${dir}`);
   for (const line of describePorts(slotModel, starting)) console.log(`  ${line}`);
+}
+
+/**
+ * Copies the named volumes of `sourceProject`'s stack into the slot's own volumes, so a slot
+ * starts with the same data (a database, uploads) without sharing the volume. `copy: true`
+ * seeds every named volume of the project; a list seeds only those. `from` names another
+ * source project and defaults to the compose project name. A slot volume that already holds
+ * data is kept, never overwritten.
+ */
+async function seedVolumes(
+  project: string,
+  model: ComposeModel,
+  volumes: Config["volumes"],
+  projectName: string | undefined,
+): Promise<void> {
+  if (volumes.copy !== true && volumes.copy.length === 0) return;
+  const declared = Object.keys(model.volumes ?? {});
+  const names = volumes.copy === true ? declared : volumes.copy;
+  const unknown = names.filter((name) => !declared.includes(name));
+  if (unknown.length > 0) {
+    throw new SlotsError(
+      `volumes.copy names volumes not in the compose file: ${unknown.join(", ")}`,
+    );
+  }
+  if (names.length === 0) return;
+  const source = volumes.from ?? projectName;
+  if (source === undefined) {
+    throw new SlotsError(
+      "volumes.copy needs 'volumes.from': the compose file declares no project name",
+    );
+  }
+
+  for (const name of names) {
+    const srcVolume = `${source}_${name}`;
+    const dstVolume = `${project}_${name}`;
+    try {
+      await capture("docker", ["volume", "inspect", srcVolume]);
+    } catch {
+      console.warn(`source volume ${srcVolume} not found; ${name} starts empty`);
+      continue;
+    }
+    const out = await capture("docker", [
+      "run",
+      "--rm",
+      "-v",
+      `${srcVolume}:/from:ro`,
+      "-v",
+      `${dstVolume}:/to`,
+      "busybox:1.37",
+      "sh",
+      "-c",
+      'if [ -z "$(ls -A /to)" ]; then cp -a /from/. /to/ && echo seeded; else echo kept; fi',
+    ]);
+    if (out.trim() === "kept") {
+      console.warn(`${dstVolume} already holds data; kept it`);
+    } else {
+      console.log(`${name}: copied ${srcVolume}`);
+    }
+  }
 }
 
 /**

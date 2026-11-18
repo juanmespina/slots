@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 // Real Docker and real git. Needs Docker running and network access to pull images.
 vi.setConfig({ testTimeout: 15 * 60_000, hookTimeout: 15 * 60_000 });
@@ -540,6 +540,84 @@ describe("up with a service name", () => {
     expect(containers(1, "web", true)).toEqual([]);
     await waitForPostgres(1);
     await ok(slots("down", "1", "--force"));
+  });
+});
+
+describe("volume seeding", () => {
+  const mainCompose = () => path.join(main, "docker-compose.yml");
+  const seedFile = () => path.join(main, "slots-seed.yaml");
+
+  afterEach(async () => {
+    for (const slot of [1, 2]) await slots("down", String(slot), "--force");
+    await run("docker", ["compose", "-p", "main", "-f", mainCompose(), "down", "-v"]);
+  });
+
+  it("copies the main stack's volume into fresh slots and keeps existing data", async () => {
+    await ok(run("docker", ["compose", "-p", "main", "-f", mainCompose(), "up", "-d", "db"]));
+    await waitFor("main db", async () => {
+      const probe = await run("docker", ["exec", `${id}_db`, "pg_isready", "-U", "postgres"]);
+      return probe.code === 0;
+    });
+    await ok(
+      run("docker", [
+        "exec",
+        `${id}_db`,
+        "psql",
+        "-U",
+        "postgres",
+        "-c",
+        "create table t(v text); insert into t values ('main')",
+      ]),
+    );
+    // a stopped source gives a clean copy instead of a crash-recovery image
+    await ok(run("docker", ["compose", "-p", "main", "-f", mainCompose(), "stop", "db"]));
+
+    // slot 1 seeds with the default source (the compose project name, 'main' here)
+    const base = readFileSync(configFile, "utf8");
+    writeFileSync(seedFile(), `${base}\nvolumes: { copy: [db_data] }\n`);
+    const one = await run("node", [
+      cli,
+      "up",
+      "1",
+      "--branch",
+      "feature/seed",
+      "--config",
+      seedFile(),
+    ]);
+    expect(one.code, describeResult(one)).toBe(0);
+    expect(one.stdout).toContain("db_data: copied main_db_data");
+    await waitForPostgres(1);
+    expect(await psql(1, "select v from t")).toBe("main");
+
+    // slot 2 seeds with an explicit 'volumes.from'
+    writeFileSync(seedFile(), `${base}\nvolumes: { copy: true, from: main }\n`);
+    const two = await run("node", [
+      cli,
+      "up",
+      "2",
+      "--branch",
+      "feature/seed",
+      "--config",
+      seedFile(),
+    ]);
+    expect(two.code, describeResult(two)).toBe(0);
+    await waitForPostgres(2);
+    expect(await psql(2, "select v from t")).toBe("main");
+    await psql(2, "insert into t values ('two')");
+
+    // a slot volume that already holds data is kept on the next up
+    const again = await run("node", [
+      cli,
+      "up",
+      "2",
+      "--branch",
+      "feature/seed",
+      "--config",
+      seedFile(),
+    ]);
+    expect(again.code, describeResult(again)).toBe(0);
+    expect(again.stderr + again.stdout).toContain("already holds data; kept it");
+    expect(await psql(2, "select string_agg(v, ',') from t")).toBe("main,two");
   });
 });
 

@@ -35,6 +35,14 @@ const configSchema = z.strictObject({
       onDown: z.array(z.string()).default([]),
     })
     .prefault({}),
+  volumes: z
+    .strictObject({
+      // true seeds every named volume of the project; a list seeds only those
+      copy: z.union([z.literal(true), z.array(z.string().min(1))]).default([]),
+      // project whose volumes are copied; defaults to the compose project name
+      from: z.string().min(1).optional(),
+    })
+    .prefault({}),
 });
 
 export interface RepoConfig {
@@ -55,6 +63,7 @@ export interface Config {
   slotsDir: string;
   repos: RepoConfig[];
   hooks: { onUp: string[]; onDown: string[] };
+  volumes: { copy: string[] | true; from?: string };
 }
 
 export class ConfigError extends Error {
@@ -133,5 +142,9 @@ export function loadConfig(file: string, home: string = homedir()): Config {
     slotsDir: resolveFromConfig(data.slotsDir),
     repos,
     hooks: data.hooks,
+    volumes: {
+      copy: data.volumes.copy,
+      ...(data.volumes.from === undefined ? {} : { from: data.volumes.from }),
+    },
   };
 }
