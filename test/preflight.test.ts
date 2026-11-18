@@ -45,6 +45,13 @@ describe("checkPrerequisites", () => {
     behavior.mockImplementation(failing("spawn docker ENOENT", null));
     checks = await checkPrerequisites();
     expect(checks.at(1)?.detail).toContain("not on PATH");
+
+    // a killed probe is also code null, but it means the engine hung, not that docker is missing
+    behavior.mockImplementation(async () => {
+      throw new ProcessError("docker", null, "timed out", true);
+    });
+    checks = await checkPrerequisites();
+    expect(checks.at(1)?.detail).toContain("daemon");
   });
 
   it("rejects compose v1 output", async () => {

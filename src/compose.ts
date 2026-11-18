@@ -86,7 +86,7 @@ function mapPath(p: string, repos: SlotRepo[]): string {
   return flavorOf(best.repo.slotPath).join(best.repo.slotPath, ...best.rest);
 }
 
-function asObject(value: unknown): Json | null {
+export function asObject(value: unknown): Json | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : null;
 }
 

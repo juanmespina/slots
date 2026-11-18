@@ -35,6 +35,8 @@ const configSchema = z.strictObject({
       onDown: z.array(z.string()).default([]),
     })
     .prefault({}),
+  // wait: false skips compose's health wait for a service that stays unhealthy on purpose
+  services: z.record(z.string(), z.strictObject({ wait: z.boolean().default(true) })).prefault({}),
   volumes: z
     .strictObject({
       // true seeds every named volume of the project; a list seeds only those
@@ -63,6 +65,7 @@ export interface Config {
   slotsDir: string;
   repos: RepoConfig[];
   hooks: { onUp: string[]; onDown: string[] };
+  services: Record<string, { wait: boolean }>;
   volumes: { copy: string[] | true; from?: string };
 }
 
@@ -142,6 +145,7 @@ export function loadConfig(file: string, home: string = homedir()): Config {
     slotsDir: resolveFromConfig(data.slotsDir),
     repos,
     hooks: data.hooks,
+    services: data.services,
     volumes: {
       copy: data.volumes.copy,
       ...(data.volumes.from === undefined ? {} : { from: data.volumes.from }),

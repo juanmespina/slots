@@ -6,6 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
+  asObject,
   buildReadAllowances,
   clonePaths,
   findSharedResources,
@@ -14,7 +15,7 @@ import {
   type ComposeModel,
   type SlotRepo,
 } from "./compose.ts";
-import { loadConfig, type Config, type RepoConfig } from "./config.ts";
+import { loadConfig, type Config } from "./config.ts";
 import {
   copyEnvFiles,
   findPortReferences,
@@ -26,6 +27,7 @@ import { capture, shell, shellQuote, stream } from "./process.ts";
 import {
   checkoutBranch,
   cloneRepo,
+  hostGitOrNull,
   isDirty,
   readHeadBranch,
   removeClone,
@@ -249,12 +251,15 @@ async function parseWorktrees(config: Config, specs: string[]): Promise<Map<stri
 }
 
 // A slot folder from before slot.json has no state but holds clones.
-function assertSameSources(
+// Returns the repos that switch from clone to worktree: their clone folder is deleted by
+// the caller after the dirty/unpushed checks, the other repos stay untouched.
+function cloneToWorktreeSwitches(
   slot: number,
   root: string,
   stored: SlotState | null,
   wanted: SlotState,
-): void {
+): string[] {
+  const switching: string[] = [];
   for (const [name, now] of Object.entries(wanted.repos)) {
     const legacyClone = !stored && existsSync(path.join(root, name, ".git"));
     const before = stored?.repos[name] ?? (legacyClone ? { branch: "" } : null);
@@ -262,23 +267,17 @@ function assertSameSources(
     const beforeWorktree = "worktree" in before ? before.worktree : null;
     const nowWorktree = "worktree" in now ? now.worktree : null;
     if (beforeWorktree !== nowWorktree) {
+      if (!beforeWorktree && nowWorktree) {
+        switching.push(name);
+        continue;
+      }
       const describe = (worktree: string | null) => (worktree ? `worktree ${worktree}` : "a clone");
       throw new SlotsError(
         `repo '${name}' of slot ${slot} uses ${describe(beforeWorktree)}, not ${describe(nowWorktree)}. Run 'slots down ${slot}' first`,
       );
     }
   }
-}
-
-function warnMissingEnvFiles(repo: RepoConfig, dir: string): void {
-  for (const file of repo.env.copy) {
-    const target = path.join(dir, file);
-    if (!existsSync(target)) {
-      console.warn(
-        `[${repo.name}] ${file} is missing in the worktree; slots does not write there. Copy it with: cp "${path.join(repo.path, file)}" "${target}"`,
-      );
-    }
-  }
+  return switching;
 }
 
 // The files of a clone were just copied; those of a worktree are only read. Prints key names
@@ -352,7 +351,26 @@ async function upUnlocked(
       }),
     ),
   };
-  assertSameSources(slot, root, readState(root, slot), wanted);
+  const switching = cloneToWorktreeSwitches(slot, root, readState(root, slot), wanted);
+  for (const name of switching) {
+    const dir = path.join(root, name);
+    const problems: string[] = [];
+    const realRepo =
+      existsSync(path.join(dir, ".git")) &&
+      (await hostGitOrNull(dir, "rev-parse", "--git-dir")) !== null;
+    if (realRepo) {
+      if (await isDirty(dir)) problems.push("uncommitted changes");
+      const unpushed = await unpushedCommits(dir);
+      if (unpushed.length > 0) problems.push(`${unpushed.length} commit(s) not pushed`);
+    }
+    if (problems.length > 0) {
+      throw new SlotsError(
+        `[${name}] the clone has ${problems.join(" and ")}; commit and push from ${dir}, or run 'slots down ${slot}'`,
+      );
+    }
+    await removeClone(dir);
+    console.log(`[${name}] removed the clone; using worktree ${worktrees.get(name)}`);
+  }
 
   const slotPaths = paths(config, slot, wanted);
   const templates = templateContext(config, slot, slotPaths.repoDirs);
@@ -363,7 +381,10 @@ async function upUnlocked(
   for (const repo of config.repos) {
     const dir = slotPaths.repoDirs[repo.name] as string;
     if (worktrees.has(repo.name)) {
-      warnMissingEnvFiles(repo, dir);
+      // a worktree is the user's own folder: copy what is missing, never overwrite
+      const missing = repo.env.copy.filter((file) => !existsSync(path.join(dir, file)));
+      await copyEnvFiles(repo.path, dir, repo.env.copy);
+      for (const file of missing) console.log(`[${repo.name}] copied ${file} into the worktree`);
       const entries = Object.entries(repo.env.set);
       if (entries.length > 0) {
         environments.set(
@@ -424,6 +445,12 @@ async function upUnlocked(
 
   // running containers may have created a link since the first check
   assertCloneLinksSafe(slotModel, slotRepos);
+  const missing = missingBindSources(slotModel);
+  if (missing.length > 0) {
+    throw new SlotsError(
+      `bind-mount sources do not exist, and Docker would create them as empty folders:\n  ${missing.join("\n  ")}`,
+    );
+  }
   await seedVolumes(slotPaths.project, slotModel, config.volumes, model.name);
   try {
     // bake refuses paths it was not granted (a dockerfile outside the build context);
@@ -434,7 +461,9 @@ async function upUnlocked(
       { cwd: slotPaths.root, ...(bakeOff ? { env: BAKE_ENTITLEMENTS_OFF } : {}) },
     );
 
-    await waitUntilHealthy(slotPaths, slotModel, starting);
+    const noWait = waitExclusions(config);
+    await waitUntilHealthy(slotPaths, slotModel, starting, noWait);
+    await warnUnhealthy(slotPaths, noWait);
   } catch (error) {
     console.log(`\nslot ${slot} did not come up. Its folders and ports:`);
     for (const [name, dir] of Object.entries(slotPaths.repoDirs)) console.log(`  ${name}: ${dir}`);
@@ -490,6 +519,15 @@ async function seedVolumes(
       console.warn(`source volume ${srcVolume} not found; ${name} starts empty`);
       continue;
     }
+    // `docker run -v` auto-creates the volume without the compose project label, and
+    // `compose down -v` would then leave it behind; label it so down removes it
+    await capture("docker", [
+      "volume",
+      "create",
+      "--label",
+      `com.docker.compose.project=${project}`,
+      dstVolume,
+    ]);
     const out = await capture("docker", [
       "run",
       "--rm",
@@ -523,8 +561,11 @@ async function waitUntilHealthy(
   slotPaths: ReturnType<typeof paths>,
   model: ComposeModel,
   only: Set<string> | null,
+  skip: ReadonlySet<string> = new Set(),
 ): Promise<void> {
-  const names = servicesWithHealthcheck(model).filter((name) => !only || only.has(name));
+  const names = servicesWithHealthcheck(model).filter(
+    (name) => (!only || only.has(name)) && !skip.has(name),
+  );
   if (names.length === 0) return;
   await stream(
     ...compose(slotPaths.project, slotPaths.composeFile, [
@@ -537,6 +578,49 @@ async function waitUntilHealthy(
     ]),
     { cwd: slotPaths.root },
   );
+}
+
+const waitExclusions = (config: Config) =>
+  new Set(
+    Object.entries(config.services)
+      .filter(([, service]) => !service.wait)
+      .map(([name]) => name),
+  );
+
+// a `wait: false` service is excluded from --wait; report it once its health settles.
+// Right after `up` health still reads 'starting', so poll briefly for a settled result.
+async function warnUnhealthy(
+  slotPaths: ReturnType<typeof paths>,
+  skip: ReadonlySet<string>,
+): Promise<void> {
+  if (skip.size === 0) return;
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const out = await capture(
+      ...compose(slotPaths.project, slotPaths.composeFile, [
+        "ps",
+        "--format",
+        "{{.Service}} {{.Health}}",
+      ]),
+    );
+    const health = new Map(
+      out
+        .split("\n")
+        .map((line) => line.trim().split(/\s+/))
+        .filter((entry): entry is [string, string] => entry.length === 2 && entry[0] !== ""),
+    );
+    const settled = new Map(
+      [...health].filter(([, status]) => status !== "starting" && status !== ""),
+    );
+    for (const name of skip) {
+      if (settled.get(name) === "unhealthy") {
+        console.warn(`${name} is running but reports 'unhealthy'`);
+      }
+    }
+    const pending = [...skip].some((name) => health.has(name) && !settled.has(name));
+    if (!pending || Date.now() >= deadline) return;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
 }
 
 export function servicesWithHealthcheck(model: ComposeModel): string[] {
@@ -716,8 +800,8 @@ async function printLosses(
     .filter((dir) => existsSync(dir));
   const worktrees = names.flatMap((name) => worktreeOf(state, name) ?? []);
   const list = (items: string[]) => (items.length > 0 ? items.join(", ") : "none");
-  console.log(`volumes deleted: ${list(volumes)}`);
-  console.log(`clone folders deleted: ${list(clones)}`);
+  console.log(`volumes to delete: ${list(volumes)}`);
+  console.log(`clone folders to delete: ${list(clones)}`);
   console.log(`worktrees kept: ${list(worktrees)}`);
 }
 
@@ -728,6 +812,7 @@ async function downUnlocked(context: CommandContext, slot: number, force: boolea
   const state = readStateForDown(paths(config, slot, null).root, slot, force);
   const slotPaths = paths(config, slot, state);
   assertNoWorktreeInside(slotPaths.root, state);
+  await stopWatch(slotPaths.root);
 
   if (!force) {
     const problems = await blockers(
@@ -762,8 +847,30 @@ async function downUnlocked(context: CommandContext, slot: number, force: boolea
     await stream("docker", ["compose", "-p", slotPaths.project, ...downArgs]);
   }
 
-  await removeClone(slotPaths.root);
+  try {
+    await removeClone(slotPaths.root);
+  } catch (error) {
+    throw new SlotsError(
+      `could not delete ${slotPaths.root}: ${(error as Error).message}\n` +
+        "a program is holding files open there (a running 'slots watch' is the usual cause)",
+    );
+  }
   console.log(`Slot ${slot} removed.`);
+}
+
+// Docker turns a missing bind-mount source into an empty folder, which almost always hides
+// a file that should have been there (a .env the checkout does not have) — fail instead
+function missingBindSources(model: ComposeModel): string[] {
+  const missing: string[] = [];
+  for (const [name, service] of Object.entries(model.services)) {
+    for (const volume of Array.isArray(service.volumes) ? service.volumes : []) {
+      const bind = asObject(volume);
+      if (bind?.type === "bind" && typeof bind.source === "string" && !existsSync(bind.source)) {
+        missing.push(`${name}: ${bind.source}`);
+      }
+    }
+  }
+  return missing;
 }
 
 // docker follows links on the host, and service containers can create them inside a clone
@@ -800,7 +907,9 @@ function neverBroughtUp(slot: number): SlotsError {
   return new SlotsError(`slot ${slot} was never brought up; run 'slots up ${slot}'`);
 }
 
-// ponytail: watch takes no lock; it runs until Ctrl+C and would block up, down, stop and start.
+// ponytail: watch takes no lock; it runs until Ctrl+C. It writes its pid so `down` can kill
+// the compose processes it would otherwise leave holding the slot folder (Windows keeps
+// them alive when only the parent dies).
 export async function watch(context: CommandContext, slot: number): Promise<void> {
   assertSlot(context.config, slot);
   const state = readState(paths(context.config, slot, null).root, slot);
@@ -815,10 +924,44 @@ export async function watch(context: CommandContext, slot: number): Promise<void
     throw new SlotsError(`slot ${slot} has no containers; run 'slots up ${slot}'`);
   }
   const bakeOff = buildReadAllowances(model).length > 0;
-  await stream(
-    ...compose(slotPaths.project, slotPaths.composeFile, ["watch", "--no-up", ...created]),
-    { cwd: slotPaths.root, ...(bakeOff ? { env: BAKE_ENTITLEMENTS_OFF } : {}) },
-  );
+  const pidFile = path.join(slotPaths.root, "watch.pid");
+  await writeFile(pidFile, String(process.pid));
+  try {
+    await stream(
+      ...compose(slotPaths.project, slotPaths.composeFile, ["watch", "--no-up", ...created]),
+      { cwd: slotPaths.root, ...(bakeOff ? { env: BAKE_ENTITLEMENTS_OFF } : {}) },
+    );
+  } finally {
+    await rm(pidFile, { force: true });
+  }
+}
+
+// Kills the process a `slots watch` recorded and its children, then drops the pid file.
+async function stopWatch(root: string): Promise<void> {
+  const file = path.join(root, "watch.pid");
+  let pid = 0;
+  try {
+    pid = Number((await readFile(file, "utf8")).trim());
+  } catch {
+    // no pid file: nothing was watching
+  }
+  if (pid && isProcessAlive(pid)) {
+    if (process.platform === "win32") {
+      await capture("taskkill", ["/PID", String(pid), "/T", "/F"]).catch(() => {});
+    } else {
+      const killTree = async (target: number): Promise<void> => {
+        const out = await capture("pgrep", ["-P", String(target)]).catch(() => "");
+        for (const child of out.split("\n").filter(Boolean).map(Number)) await killTree(child);
+        try {
+          process.kill(target, "SIGTERM");
+        } catch {
+          // already gone
+        }
+      };
+      await killTree(pid);
+    }
+  }
+  await rm(file, { force: true });
 }
 
 /** Stops the containers of slot `slot`; containers, volumes, clones and worktrees stay. */
@@ -859,7 +1002,9 @@ async function startUnlocked(context: CommandContext, slot: number): Promise<voi
     cwd: slotPaths.root,
   });
   // wait only on services with a container: --wait would create the others
-  await waitUntilHealthy(slotPaths, model, new Set(states.keys()));
+  const noWait = waitExclusions(context.config);
+  await waitUntilHealthy(slotPaths, model, new Set(states.keys()), noWait);
+  await warnUnhealthy(slotPaths, noWait);
 }
 
 interface ComposeProject {

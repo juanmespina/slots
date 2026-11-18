@@ -53,6 +53,9 @@ repos:
 hooks:
   onUp: [] # shell commands on the host, run after `compose up` (see "Preparing a slot")
   onDown: [] # shell commands on the host, run before `compose down`
+services:
+  worker:
+    wait: false # skip compose's health wait for this service (warned when unhealthy)
 volumes:
   copy: [] # named volumes to seed from the main stack, or true for all of them
   from: # project whose volumes are copied; default: the compose project name
@@ -81,11 +84,11 @@ Use `exec -T` so the command does not need a terminal. `{dir:web}` is quoted for
 
 ### Waiting for services
 
-After starting the containers, `slots up` and `slots start` run `docker compose up --wait` for the services that define a `healthcheck:` in the compose file, so `onUp` and the "Slot is up" message come after those services are healthy. The call names only those services, with `--no-deps --no-recreate --no-build`, so it starts and rebuilds nothing and does not run a dependency job a second time. Services without a healthcheck are not waited for: Compose's `--wait` on a service that exits on purpose (a one-shot job that ends with code 0) fails with `exited (0)`, and a compose file does not say which services are jobs. A healthcheck that exists only in the image (`HEALTHCHECK` in a Dockerfile) is not in the compose model and is not waited for; declare it in the compose file. There is no timeout setting: Compose stops waiting when a healthcheck reports `unhealthy`.
+After starting the containers, `slots up` and `slots start` run `docker compose up --wait` for the services that define a `healthcheck:` in the compose file, so `onUp` and the "Slot is up" message come after those services are healthy. A service that stays unhealthy on purpose can opt out with `services.<name>.wait: false` in `slots.yaml`; it is skipped by `--wait`, and `slots` warns if it still reports `unhealthy` once its health settles. The call names only those services, with `--no-deps --no-recreate --no-build`, so it starts and rebuilds nothing and does not run a dependency job a second time. Services without a healthcheck are not waited for: Compose's `--wait` on a service that exits on purpose (a one-shot job that ends with code 0) fails with `exited (0)`, and a compose file does not say which services are jobs. A healthcheck that exists only in the image (`HEALTHCHECK` in a Dockerfile) is not in the compose model and is not waited for; declare it in the compose file. There is no timeout setting: Compose stops waiting when a healthcheck reports `unhealthy`.
 
 ### Ports in env files
 
-For each `env.copy` file, `up` prints a warning for every `KEY=value` whose value contains a published port of the compose file as a whole number (`:3000`, `=3000`, not `30001`), because the slot publishes it on another port: `[api] .env: API_URL contains port 3000, which slot 2 publishes as 3200; use {port:3000} in env.set`. Keys already in `env.set` are skipped. The warning shows the key and the port, never the value. Files in a worktree are only read.
+For each `env.copy` file, `up` prints a warning for every `KEY=value` whose value puts a published port behind a host-facing address (`localhost:3000`, `127.0.0.1:5432`, `0.0.0.0:8080`, `host.docker.internal:6379`), because the slot publishes it on another port: `[api] .env: API_URL contains port 3000, which slot 2 publishes as 3200; use {port:3000} in env.set`. A port on a container-internal name or a bare value (`PORT=3000`, `postgres://u@db:5432/x`) keeps its meaning inside the slot and does not warn. Keys already in `env.set` are skipped. The warning shows the key and the port, never the value.
 
 ### What `up` refuses
 
@@ -116,7 +119,7 @@ Other option: `--config <file>` (default `./slots.yaml`). `slot.json` in the slo
 ## Slot lifecycle
 
 - `up` creates or updates a slot, `stop` and `start` pause and resume its containers, `down` removes it.
-- `up`, `down`, `stop` and `start` take a lock file, `<slotsDir>/<name>/<n>.lock`, that holds the process id of the running command. A second command on the same slot fails with `slot <n> is busy`. A lock left by a process that no longer exists is replaced. `ls`, `context` and `watch` take no lock (`watch` runs until you stop it).
+- `up`, `down`, `stop` and `start` take a lock file, `<slotsDir>/<name>/<n>.lock`, that holds the process id of the running command. A second command on the same slot fails with `slot <n> is busy`. A lock left by a process that no longer exists is replaced. `ls`, `context` and `watch` take no lock (`watch` runs until you stop it). `watch` records its process id in `<slot>/watch.pid`; `down` kills that process tree first, because a `compose watch` left behind keeps the slot folder locked on Windows.
 - If `up` fails midway (for example a clone fails), `slots ls` shows the slot as `not brought up` while it has no compose file. Fix the cause and run `slots up` again: finished clones are reused. `slots down` removes the slot, including leftover `*.partial` clone folders.
 
 ## Working in a slot
@@ -142,9 +145,9 @@ slots up 1 --worktree api=../api-task --worktree web=../web-task
 slots up 2 --branch feature/x --worktree api=../api-task   # web is cloned on feature/x
 ```
 
-A repo named with `--worktree` uses that existing folder directly: services build from and bind-mount it, so uncommitted and new files run immediately. The path must be the top folder of a Git checkout or worktree. `--branch` is needed only when at least one repo is cloned. Repeat `up` with the same `--worktree` values to rebuild; changing a repo between clone and worktree, or to another worktree, needs `slots down <n>` first.
+A repo named with `--worktree` uses that existing folder directly: services build from and bind-mount it, so uncommitted and new files run immediately. The path must be the top folder of a Git checkout or worktree. `--branch` is needed only when at least one repo is cloned. Repeat `up` with the same `--worktree` values to rebuild. Switching a repo from clone to worktree removes just that repo's clone folder (after the same dirty/unpushed checks `down` uses); the other repos of the slot are untouched. The other direction, or another worktree, needs `slots down <n>` first.
 
-- **What slots writes:** nothing inside a worktree. `env.copy` and `env.set` do not write files there. For each `env.copy` file missing in the worktree, `up` prints a warning with the `cp` command to run yourself.
+- **What slots writes into a worktree:** only the files of `env.copy` that are missing there, copied from the main checkout and never overwritten. `env.set` writes no file there. A mounted file missing in the worktree stops `up` before Compose can create it as an empty folder.
 - **Env values:** the rendered `env.set` values go into the Compose `environment` of every service that builds from or bind-mounts a path inside that worktree. An app that reads `.env` itself (not through the container environment) does not see them; `up` warns once per such repo.
 - **Git inside containers does not work:** a worktree's `.git` file holds a host path. Git runs on the host.
 - **`slots down <n>`** never deletes a worktree, and does not check it for uncommitted or unpushed work. It refuses if a worktree is inside the slot folder. Cloned repos keep the checks and `--force`.

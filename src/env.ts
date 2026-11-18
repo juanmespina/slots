@@ -77,13 +77,15 @@ export async function copyEnvFiles(source: string, dest: string, files: string[]
   }
 }
 
-// a whole number: not part of a longer number, a word or a decimal
-const WHOLE_NUMBER = /(?<![\w.])\d+(?!\w)/g;
+// a port that follows a host-facing address; container-internal names (PORT=3000,
+// postgres://u@db:5432/x) keep their port, so only these warn correctly
+const HOST_PORT = /(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal):(\d+)/g;
 
 /**
- * The keys of KEY=value lines in `text` whose value holds one of `ports` as a whole number
- * (`:3000`, `=3000`, not `30001`), once per key and port. Keys in `skip` are ignored. Only
- * key names and ports are returned, never values, so callers can print them safely.
+ * The keys of KEY=value lines in `text` whose value holds one of `ports` behind a
+ * host-facing address (`localhost:3000`, `0.0.0.0:5432`), once per key and port. Keys in
+ * `skip` are ignored. Only key names and ports are returned, never values, so callers can
+ * print them safely.
  * ponytail: line-based; multi-line quoted values and `export` prefixes other than `export ` are
  * not understood.
  */
@@ -101,8 +103,8 @@ export function findPortReferences(
       .replace(/^\s*export\s+/, "")
       .trim();
     if (skip.has(key)) continue;
-    for (const [match] of line.slice(separator + 1).matchAll(WHOLE_NUMBER)) {
-      const port = Number(match);
+    for (const match of line.slice(separator + 1).matchAll(HOST_PORT)) {
+      const port = Number(match[1]);
       if (ports.has(port)) found.set(`${key}:${port}`, { key, port });
     }
   }
@@ -132,8 +134,15 @@ export async function setEnvValues(
   for (const [key, template] of entries) {
     const line = `${key}=${renderTemplate(template, context)}`;
     const index = lines.findIndex((existing) => existing.startsWith(`${key}=`));
-    if (index === -1) lines.push(line);
-    else lines[index] = line;
+    if (index === -1) {
+      lines.push(line);
+      continue;
+    }
+    lines[index] = line;
+    // a repeated key would keep its later value and win over ours, so drop the rest
+    for (let i = lines.length - 1; i > index; i--) {
+      if (lines[i]?.startsWith(`${key}=`)) lines.splice(i, 1);
+    }
   }
   // rename replaces a link planted at `file` instead of following it; "wx" refuses an existing temp name
   const temporary = `${file}.slots-${process.pid}.tmp`;

@@ -25,8 +25,10 @@ async function dockerStatus(): Promise<PrerequisiteStatus> {
     ).trim();
     return { ok: true, detail: `docker ${server}` };
   } catch (error) {
+    // a spawn failure is code null; a killed probe (timeout) is code null too, so the
+    // timeout flag is what separates "not installed" from "installed but not responding"
     const detail =
-      error instanceof ProcessError && error.code === null
+      error instanceof ProcessError && error.code === null && !error.timedOut
         ? "docker is not on PATH — install Docker"
         : "docker daemon is not reachable — start Docker Desktop";
     return { ok: false, detail };

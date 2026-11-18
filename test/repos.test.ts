@@ -88,6 +88,24 @@ describe("cloneRepo", () => {
     expect(await readHeadBranch(slotDir)).toBeNull();
   });
 
+  // the FSG parser keeps files like 'AP:name.json' that NTFS cannot hold; the source
+  // checkout has core.protectNTFS=false and marks them skip-worktree. A clone must copy
+  // both or its checkout fails with 'invalid path'.
+  it("keeps skip-worktree paths and core.protectNTFS of the source checkout", async () => {
+    const blob = git(main, "hash-object", "-w", "--stdin");
+    git(main, "config", "core.protectNTFS", "false");
+    git(main, "update-index", "--add", "--cacheinfo", `100644,${blob},dir/AP:name.json`);
+    git(main, "commit", "-m", "ntfs-illegal path");
+    git(main, "update-index", "--skip-worktree", "--", "dir/AP:name.json");
+
+    await cloneRepo(main, slotDir);
+
+    expect(existsSync(path.join(slotDir, "a.txt"))).toBe(true);
+    expect(existsSync(path.join(slotDir, "dir", "AP:name.json"))).toBe(false);
+    expect(git(slotDir, "config", "--get", "core.protectNTFS")).toBe("false");
+    expect(git(slotDir, "status", "--porcelain")).toBe("");
+  });
+
   it("does not mirror remote branches it was not asked for", async () => {
     // remote branches that differ only by case cannot be materialized on Windows;
     // mirroring only what the slot needs avoids copying them

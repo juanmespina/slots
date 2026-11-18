@@ -84,6 +84,39 @@ describe("up", () => {
     expect(existsSync(slotFolder())).toBe(false);
   });
 
+  it("fails when a bind-mount source does not exist instead of letting Docker mkdir it", async () => {
+    writeFileSync(
+      path.join(dir, "docker-compose.yml"),
+      'services:\n  app:\n    image: busybox\n    command: ["sleep", "300"]\n    volumes:\n      - ./missing.env:/app/.env\n',
+    );
+    const api = makeCheckout("wta");
+    const web = makeCheckout("wtw");
+
+    await expect(up(context(), 1, { worktrees: [`api=${api}`, `web=${web}`] })).rejects.toThrow(
+      /bind-mount sources do not exist.*missing\.env/s,
+    );
+    expect(existsSync(path.join(dir, "missing.env"))).toBe(false);
+  });
+
+  it("comes up with a warning when a wait:false service is unhealthy", async () => {
+    writeFileSync(
+      path.join(dir, "docker-compose.yml"),
+      'services:\n  bad:\n    image: busybox\n    command: ["sleep", "60"]\n    healthcheck:\n      test: ["CMD-SHELL", "exit 1"]\n      interval: 1s\n      retries: 1\n',
+    );
+    const api = makeCheckout("wta");
+    const web = makeCheckout("wtw");
+    const stderr = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await up(context("services:\n  bad:\n    wait: false\n"), 1, {
+        worktrees: [`api=${api}`, `web=${web}`],
+      });
+      expect(stderr.mock.calls.flat().join(" ")).toContain("unhealthy");
+    } finally {
+      stderr.mockRestore();
+      await down(context(), 1, true).catch(() => {});
+    }
+  });
+
   it.each([0, 4, 1.5, Number.NaN])("rejects slot %s outside 1..maxSlots", async (slot) => {
     await expect(up(context(), slot, { branch: "feature/x" })).rejects.toThrow(/between 1 and 3/);
   });
@@ -180,12 +213,22 @@ describe("up with --worktree", () => {
     );
   });
 
-  it("refuses a slot whose repo was a clone when it is now a worktree", async () => {
+  it("removes a clean clone when the repo becomes a worktree, and refuses a dirty one", async () => {
     const checkout = makeCheckout("wt");
+    const clone = path.join(slotFolder(), "api");
+    mkdirSync(clone, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: clone, stdio: "ignore" });
     writeState({ api: { branch: "b" }, web: { branch: "b" } });
+
+    writeFileSync(path.join(clone, "dirty.txt"), "x");
     await expect(upWith([`api=${checkout}`], "b")).rejects.toThrow(
-      /repo 'api' of slot 1 uses a clone, not worktree .*Run 'slots down 1' first/,
+      /the clone has uncommitted changes.*'slots down 1'/,
     );
+
+    rmSync(path.join(clone, "dirty.txt"));
+    // the switch removes just this clone; the later failure is web, which is not a repo
+    await expect(upWith([`api=${checkout}`], "b")).rejects.toThrow(/web/);
+    expect(existsSync(clone)).toBe(false);
   });
 
   it("refuses a slot whose repo used another worktree", async () => {
@@ -203,8 +246,11 @@ describe("up with --worktree", () => {
 
   it("treats a slot folder without slot.json that holds a clone as clone mode", async () => {
     const checkout = makeCheckout("wt");
-    mkdirSync(path.join(slotFolder(), "api", ".git"), { recursive: true });
-    await expect(upWith([`api=${checkout}`], "b")).rejects.toThrow(/Run 'slots down 1' first/);
+    const clone = path.join(slotFolder(), "api");
+    mkdirSync(path.join(clone, ".git"), { recursive: true });
+    // the legacy clone switches to the worktree; the later failure is web, not a repo
+    await expect(upWith([`api=${checkout}`], "b")).rejects.toThrow(/web/);
+    expect(existsSync(clone)).toBe(false);
   });
 
   it("refuses an unreadable slot.json", async () => {
@@ -629,8 +675,8 @@ describe("down says what it deletes and keeps", () => {
     );
 
     expect(lines).toEqual([
-      "volumes deleted: none",
-      `clone folders deleted: ${path.join(slotFolder(), "web")}`,
+      "volumes to delete: none",
+      `clone folders to delete: ${path.join(slotFolder(), "web")}`,
       `worktrees kept: ${checkout}`,
     ]);
   });

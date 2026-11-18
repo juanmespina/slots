@@ -8,7 +8,7 @@ const hostGit = (cwd: string, ...args: string[]) =>
     cwd,
   });
 
-async function hostGitOrNull(cwd: string, ...args: string[]): Promise<string | null> {
+export async function hostGitOrNull(cwd: string, ...args: string[]): Promise<string | null> {
   try {
     return (await hostGit(cwd, ...args)).trim();
   } catch {
@@ -43,7 +43,27 @@ export async function cloneRepo(
 ): Promise<void> {
   const partial = `${dest}.partial`;
   await removeClone(partial);
-  await capture("git", ["clone", "--local", "--no-hardlinks", source, partial]);
+  // --no-checkout: checkouts that keep NTFS-illegal names (':' in paths) mark them
+  // skip-worktree; the flags and the protectNTFS setting are copied before checking out
+  await capture("git", ["clone", "--local", "--no-hardlinks", "--no-checkout", source, partial]);
+
+  const skipped = (await hostGitOrNull(source, "ls-files", "-v", "-z")) ?? "";
+  const skipPaths = skipped
+    .split("\0")
+    .filter((entry) => entry.startsWith("S "))
+    .map((entry) => entry.slice(2))
+    .filter(Boolean);
+  const protect = await hostGitOrNull(source, "config", "--get", "core.protectNTFS");
+  if (protect !== null || skipPaths.length > 0) {
+    await hostGit(partial, "config", "core.protectNTFS", protect ?? "false");
+  }
+  // --no-checkout left the index empty; read-tree fills it without touching the worktree,
+  // so the skip-worktree marks can go in before the checkout writes any file
+  await hostGit(partial, "read-tree", "HEAD");
+  if (skipPaths.length > 0) {
+    await hostGit(partial, "update-index", "--skip-worktree", "--", ...skipPaths);
+  }
+  await hostGit(partial, "checkout", "-f", "HEAD");
 
   const initial = await hostGitOrNull(partial, "symbolic-ref", "--short", "--quiet", "HEAD");
   if (initial) {
