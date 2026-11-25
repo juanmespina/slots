@@ -54,6 +54,18 @@ describe("checkPrerequisites", () => {
     expect(checks.at(1)?.detail).toContain("daemon");
   });
 
+  it("reports an engine HTTP failure without blaming PATH", async () => {
+    behavior.mockImplementation(async (_command, args) => {
+      if (args[0] !== "version") return "2.39.2\n";
+      throw new ProcessError("docker", 1, "request returned 500 Internal Server Error");
+    });
+    const checks = await checkPrerequisites();
+    expect(checks.at(1)?.ok).toBe(false);
+    expect(checks.at(1)?.detail).toContain("daemon");
+    expect(checks.at(1)?.detail).not.toContain("PATH");
+    expect(checks.at(2)?.ok).toBe(true);
+  });
+
   it("rejects compose v1 output", async () => {
     behavior.mockImplementation(async (command, args) =>
       args[0] === "version" ? "29.8.2\n" : "1.29.2\n",

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { capture, ProcessError, shell, shellQuote } from "../src/process.ts";
+import { capture, ProcessError, shell, shellQuote, stream } from "../src/process.ts";
 
 let dir: string;
 
@@ -46,6 +46,17 @@ describe("shell", () => {
   it("rejects with the exit code when the command fails", async () => {
     await expect(shell("exit 3")).rejects.toThrow(ProcessError);
     await expect(shell("exit 3")).rejects.toThrow(/exit 3/);
+  });
+});
+
+describe("stream failures", () => {
+  it("retains stderr including a final line without a newline", async () => {
+    await expect(
+      stream(process.execPath, [
+        "-e",
+        "process.stderr.write('engine failed'); process.exitCode = 3",
+      ]),
+    ).rejects.toThrow(/exit 3.*engine failed/s);
   });
 });
 
