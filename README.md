@@ -61,6 +61,8 @@ volumes:
   from: # project whose volumes are copied; default: the compose project name
 ```
 
+For clones, `env.set` also updates matching keys in every `env.copy` file. Keys absent from those files are added only to `.env`; existing worktree files are not rewritten.
+
 Templates in `env.set` and hooks: `{slot}`, `{port:3800}` (that port in this slot), `{dir:api}` (clone folder of repo `api`; quoted for the shell in hooks). Unknown keys in the file are an error.
 
 **`slots.yaml` is trusted input.** Hooks are commands that run on your machine with your rights: through `cmd.exe` on Windows and `/bin/sh` on Linux and macOS. Only use a `slots.yaml` you wrote or reviewed.

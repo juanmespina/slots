@@ -404,7 +404,7 @@ async function upUnlocked(
       await cloneRepo(repo.path, dir, [branch as string, repo.branchFrom]);
     }
     await copyEnvFiles(repo.path, dir, repo.env.copy);
-    await setEnvValues(dir, repo.env.set, templates);
+    await setEnvValues(dir, repo.env.set, templates, repo.env.copy);
   }
 
   warnShiftedPorts(config, model, slot, slotPaths.repoDirs, starting);

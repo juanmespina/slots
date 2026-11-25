@@ -79,6 +79,18 @@ describe("copyEnvFiles", () => {
 });
 
 describe("setEnvValues", () => {
+  it("updates matching keys in copied files without adding unrelated keys", async () => {
+    writeFileSync(path.join(dest, ".env.local"), "PORT=old\r\nPORT=older\r\nKEEP=yes\r\n");
+    writeFileSync(path.join(dest, ".env.production"), "OTHER=yes\n");
+    await setEnvValues(dest, { PORT: "{port:3000}", NEW: "value" }, context, [
+      ".env",
+      ".env.local",
+      ".env.production",
+    ]);
+    expect(readFileSync(path.join(dest, ".env.local"), "utf8")).toBe("PORT=3200\r\nKEEP=yes\r\n");
+    expect(readFileSync(path.join(dest, ".env.production"), "utf8")).toBe("OTHER=yes\n");
+    expect(readFileSync(path.join(dest, ".env"), "utf8")).toBe("PORT=3200\nNEW=value\n");
+  });
   it("replaces existing keys, appends new ones and renders templates", async () => {
     writeFileSync(path.join(dest, ".env"), "KEEP=1\nCORS=old\n");
 

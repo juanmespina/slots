@@ -116,11 +116,32 @@ export async function setEnvValues(
   repoDir: string,
   values: Record<string, string>,
   context: TemplateContext,
+  copiedFiles: string[] = [],
+): Promise<void> {
+  if (Object.keys(values).length === 0) return;
+  for (const relative of new Set(copiedFiles.filter((name) => name !== ".env"))) {
+    const target = insideRepo(repoDir, relative);
+    assertNoSymlinks(repoDir, target);
+    const text = await readFile(target, "utf8");
+    const present = Object.fromEntries(
+      Object.entries(values).filter(([key]) =>
+        text.split(/\r?\n/).some((line) => line.startsWith(`${key}=`)),
+      ),
+    );
+    await setEnvFile(repoDir, target, present, context);
+  }
+  await setEnvFile(repoDir, path.join(repoDir, ".env"), values, context);
+}
+
+async function setEnvFile(
+  repoDir: string,
+  file: string,
+  values: Record<string, string>,
+  context: TemplateContext,
 ): Promise<void> {
   const entries = Object.entries(values);
   if (entries.length === 0) return;
 
-  const file = path.join(repoDir, ".env");
   assertNoSymlinks(repoDir, file);
   let text = "";
   try {
