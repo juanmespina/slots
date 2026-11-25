@@ -25,7 +25,12 @@ const repoSchema = z.strictObject({
 const configSchema = z.strictObject({
   name: identifier,
   compose: z.string().min(1).default("./docker-compose.yml"),
+  // docker size (512m, 2g); the value is not validated further — compose reports bad units
   maxSlots: z.number().int().min(1).max(99).default(3),
+  memory: z
+    .string()
+    .regex(/^\d+(\.\d+)?[kmgt]?b?$/i, "memory must look like 512m or 2g")
+    .optional(),
   portStep: z.number().int().min(1).default(100),
   slotsDir: z.string().min(1).default("~/.slots"),
   repos: z.array(repoSchema).min(1),
@@ -35,8 +40,20 @@ const configSchema = z.strictObject({
       onDown: z.array(z.string()).default([]),
     })
     .prefault({}),
-  // wait: false skips compose's health wait for a service that stays unhealthy on purpose
-  services: z.record(z.string(), z.strictObject({ wait: z.boolean().default(true) })).prefault({}),
+  // wait: false skips compose's health wait for a service that stays unhealthy on purpose;
+  // memory overrides the top-level memory limit for that service
+  services: z
+    .record(
+      z.string(),
+      z.strictObject({
+        wait: z.boolean().default(true),
+        memory: z
+          .string()
+          .regex(/^\d+(\.\d+)?[kmgt]?b?$/i, "memory must look like 512m or 2g")
+          .optional(),
+      }),
+    )
+    .prefault({}),
   volumes: z
     .strictObject({
       // true seeds every named volume of the project; a list seeds only those
@@ -65,7 +82,8 @@ export interface Config {
   slotsDir: string;
   repos: RepoConfig[];
   hooks: { onUp: string[]; onDown: string[] };
-  services: Record<string, { wait: boolean }>;
+  memory?: string | undefined;
+  services: Record<string, { wait: boolean; memory?: string | undefined }>;
   volumes: { copy: string[] | true; from?: string };
 }
 
@@ -145,6 +163,7 @@ export function loadConfig(file: string, home: string = homedir()): Config {
     slotsDir: resolveFromConfig(data.slotsDir),
     repos,
     hooks: data.hooks,
+    memory: data.memory,
     services: data.services,
     volumes: {
       copy: data.volumes.copy,

@@ -32,6 +32,9 @@ export interface SlotComposeOptions {
   maxSlots: number;
   portStep: number;
   repos: SlotRepo[];
+  /** Memory cap for every service (docker size like "2g"); per-service values win. */
+  memory?: string | undefined;
+  serviceMemory?: Record<string, string>;
 }
 
 export class ComposeError extends Error {
@@ -316,8 +319,18 @@ export function toSlotCompose(model: ComposeModel, options: SlotComposeOptions):
   result.name = options.projectName;
   const offset = options.slot * options.portStep;
 
-  for (const service of Object.values(result.services)) {
+  for (const [name, service] of Object.entries(result.services)) {
     delete service.container_name;
+    const memory = options.serviceMemory?.[name] ?? options.memory;
+    if (memory !== undefined) {
+      const deploy = asObject(service.deploy) ?? {};
+      const resources = asObject(deploy.resources) ?? {};
+      const limits = asObject(resources.limits) ?? {};
+      limits.memory = memory;
+      resources.limits = limits;
+      deploy.resources = resources;
+      service.deploy = deploy;
+    }
     if (Array.isArray(service.ports)) {
       for (const entry of service.ports) {
         const port = asObject(entry);

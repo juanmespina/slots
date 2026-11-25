@@ -98,6 +98,26 @@ describe("up", () => {
     expect(existsSync(path.join(dir, "missing.env"))).toBe(false);
   });
 
+  it("applies the configured memory cap to the running container", async () => {
+    writeFileSync(
+      path.join(dir, "docker-compose.yml"),
+      'services:\n  app:\n    image: busybox\n    command: ["sleep", "60"]\n',
+    );
+    const api = makeCheckout("wta");
+    const web = makeCheckout("wtw");
+    try {
+      await up(context("memory: 64m\n"), 1, { worktrees: [`api=${api}`, `web=${web}`] });
+      const inspect = execFileSync(
+        "docker",
+        ["inspect", "--format", "{{.HostConfig.Memory}}", "unit-slot1-app-1"],
+        { encoding: "utf8" },
+      );
+      expect(inspect.trim()).toBe(String(64 * 1024 * 1024));
+    } finally {
+      await down(context(), 1, true).catch(() => {});
+    }
+  });
+
   it("reports starting without waiting for a wait:false service's first health result", async () => {
     writeFileSync(
       path.join(dir, "docker-compose.yml"),

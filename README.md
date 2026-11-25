@@ -39,6 +39,7 @@ compose: ./docker-compose.yml
 maxSlots: 3
 portStep: 100 # slot N publishes port + N * portStep (3800 -> 4000 in slot 2)
 slotsDir: ~/.slots # where clones and generated files live; keep it outside synced folders
+memory: 2g # hard memory cap for every container of the slot; overrides image/compose limits
 repos:
   - name: api
     path: ./shop-api # main checkout; only read
@@ -56,6 +57,7 @@ hooks:
 services:
   worker:
     wait: false # skip compose's health wait for this service (warned when unhealthy)
+    memory: 4g # override the slot-wide cap for this service
 volumes:
   copy: [] # named volumes to seed from the main stack, or true for all of them
   from: # project whose volumes are copied; default: the compose project name

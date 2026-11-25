@@ -426,6 +426,12 @@ async function upUnlocked(
     maxSlots: config.maxSlots,
     portStep: config.portStep,
     repos: slotRepos,
+    memory: config.memory,
+    serviceMemory: Object.fromEntries(
+      Object.entries(config.services).flatMap(([name, s]) =>
+        s.memory === undefined ? [] : [[name, s.memory]],
+      ),
+    ),
   });
   assertCloneLinksSafe(slotModel, slotRepos);
   await writePrivateFile(slotPaths.composeFile, JSON.stringify(slotModel, null, 2) + "\n");

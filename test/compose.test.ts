@@ -129,6 +129,28 @@ describe("toSlotCompose", () => {
     expect(service(result, "db").ports[0]).toMatchObject({ target: 5432, published: "5632" });
   });
 
+  it("caps every service's memory, with a per-service override winning", () => {
+    const model: ComposeModel = {
+      services: {
+        api: { deploy: { resources: { limits: { cpus: "1.0" }, reservations: { cpus: "0.5" } } } },
+        db: {},
+      },
+    };
+    const result = toSlotCompose(
+      model,
+      options({ repos: [], memory: "2g", serviceMemory: { api: "4g" } }),
+    );
+    expect(service(result, "api").deploy).toEqual({
+      resources: { limits: { cpus: "1.0", memory: "4g" }, reservations: { cpus: "0.5" } },
+    });
+    expect(service(result, "db").deploy).toEqual({ resources: { limits: { memory: "2g" } } });
+  });
+
+  it("leaves services untouched when no memory limit is configured", () => {
+    const model: ComposeModel = { services: { api: { image: "x" } } };
+    expect(service(toSlotCompose(model, options({ repos: [] })), "api").deploy).toBeUndefined();
+  });
+
   it("leaves container-only ports without a published port alone", () => {
     const model: ComposeModel = {
       services: { db: { ports: [{ target: 5432, protocol: "tcp" }] } },
