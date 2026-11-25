@@ -594,8 +594,7 @@ async function warnUnhealthy(
   skip: ReadonlySet<string>,
 ): Promise<void> {
   if (skip.size === 0) return;
-  const deadline = Date.now() + 30_000;
-  for (;;) {
+  {
     const out = await capture(
       ...compose(slotPaths.project, slotPaths.composeFile, [
         "ps",
@@ -609,17 +608,12 @@ async function warnUnhealthy(
         .map((line) => line.trim().split(/\s+/))
         .filter((entry): entry is [string, string] => entry.length === 2 && entry[0] !== ""),
     );
-    const settled = new Map(
-      [...health].filter(([, status]) => status !== "starting" && status !== ""),
-    );
     for (const name of skip) {
-      if (settled.get(name) === "unhealthy") {
-        console.warn(`${name} is running but reports 'unhealthy'`);
+      const status = health.get(name);
+      if (status === "unhealthy" || status === "starting") {
+        console.warn(`${name} reports '${status}'; health wait disabled`);
       }
     }
-    const pending = [...skip].some((name) => health.has(name) && !settled.has(name));
-    if (!pending || Date.now() >= deadline) return;
-    await new Promise((resolve) => setTimeout(resolve, 1000));
   }
 }
 

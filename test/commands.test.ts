@@ -98,10 +98,10 @@ describe("up", () => {
     expect(existsSync(path.join(dir, "missing.env"))).toBe(false);
   });
 
-  it("comes up with a warning when a wait:false service is unhealthy", async () => {
+  it("reports starting without waiting for a wait:false service's first health result", async () => {
     writeFileSync(
       path.join(dir, "docker-compose.yml"),
-      'services:\n  bad:\n    image: busybox\n    command: ["sleep", "60"]\n    healthcheck:\n      test: ["CMD-SHELL", "exit 1"]\n      interval: 1s\n      retries: 1\n',
+      'services:\n  bad:\n    image: busybox\n    command: ["sleep", "60"]\n    healthcheck:\n      test: ["CMD-SHELL", "exit 1"]\n      interval: 1m\n      retries: 1\n',
     );
     const api = makeCheckout("wta");
     const web = makeCheckout("wtw");
@@ -110,7 +110,9 @@ describe("up", () => {
       await up(context("services:\n  bad:\n    wait: false\n"), 1, {
         worktrees: [`api=${api}`, `web=${web}`],
       });
-      expect(stderr.mock.calls.flat().join(" ")).toContain("unhealthy");
+      expect(stderr.mock.calls.flat().join(" ")).toContain(
+        "reports 'starting'; health wait disabled",
+      );
     } finally {
       stderr.mockRestore();
       await down(context(), 1, true).catch(() => {});
