@@ -92,7 +92,7 @@ describe("other arguments", () => {
     expect(result.stderr).toContain("unknown command 'frobnicate'");
   });
 
-  it.each(["push", "ssh"])("rejects the removed command '%s'", async (command) => {
+  it.each(["ssh"])("rejects the removed command '%s'", async (command) => {
     const result = await run(command, "1");
 
     expect(result.code).toBe(1);

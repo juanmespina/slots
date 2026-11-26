@@ -1027,6 +1027,29 @@ async function branchLabel(dir: string): Promise<string> {
   return (await readHeadBranch(dir)) ?? "(detached)";
 }
 
+/**
+ * Runs `git push -u origin <branch>` in every repo of the slot, clone or worktree: each
+ * folder is a normal checkout, so pushing is a normal git push with the user's credentials.
+ */
+export async function push(context: CommandContext, slot: number): Promise<void> {
+  const { config } = context;
+  assertSlot(config, slot);
+  const slotPaths = paths(config, slot, readState(paths(config, slot, null).root, slot));
+  if (!existsSync(slotPaths.stateFile)) {
+    throw new SlotsError(`slot ${slot} does not exist; run 'slots up ${slot}' first`);
+  }
+  for (const repo of config.repos) {
+    const dir = slotPaths.repoDirs[repo.name] as string;
+    const branch = await readHeadBranch(dir);
+    if (branch === null) {
+      console.warn(`[${repo.name}] ${dir} is on a detached HEAD; check out a branch, skipping`);
+      continue;
+    }
+    console.log(`[${repo.name}] pushing ${branch} (${dir})`);
+    await stream("git", ["-c", "core.fsmonitor=false", "-C", dir, "push", "-u", "origin", branch]);
+  }
+}
+
 export async function ls(context: CommandContext): Promise<void> {
   const { config } = context;
   const projects = JSON.parse(

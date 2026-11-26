@@ -4,6 +4,7 @@ import {
   down,
   locateSlot,
   ls,
+  push,
   showContext,
   start,
   stop,
@@ -29,6 +30,8 @@ Commands:
                               does not rebuild, re-clone or run the onUp hooks
                               (use 'up' for that)
   ls                          list slots
+  push <slot>                 push the current branch of each repo of the slot to its
+                              origin remote (clones and worktrees alike)
   context [slot]              print how to run and test a slot; without a slot,
                               the slot that contains the current folder
   watch <slot>                run 'docker compose watch' for the slot
@@ -69,11 +72,11 @@ async function main(): Promise<void> {
     if (!(await doctor())) process.exitCode = 1;
     return;
   }
-  const commands = new Set(["up", "down", "stop", "start", "watch", "ls", "context"]);
+  const commands = new Set(["up", "down", "stop", "start", "watch", "ls", "push", "context"]);
   if (!commands.has(command)) {
     throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`);
   }
-  await ensurePrerequisites();
+  if (command !== "push") await ensurePrerequisites(); // push is host git only, no Docker
 
   const slotNumber = (value: string) => {
     if (!/^[0-9]+$/.test(value)) throw new SlotsError(`'${value}' is not a slot number`);
@@ -108,6 +111,8 @@ async function main(): Promise<void> {
       return watch(context, slot());
     case "ls":
       return ls(context);
+    case "push":
+      return push(context, slot());
     default:
       throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`);
   }

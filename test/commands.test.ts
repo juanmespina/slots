@@ -18,6 +18,7 @@ import {
   assertPortsFree,
   down,
   ls,
+  push,
   servicesToStart,
   servicesWithHealthcheck,
   SlotsError,
@@ -720,6 +721,61 @@ describe("after an up that failed midway", () => {
 
     await down(ctx, 1, false);
     expect(existsSync(slotFolder())).toBe(false);
+  });
+});
+
+describe("push", () => {
+  const remote = () => {
+    const bare = path.join(dir, "remote.git");
+    execFileSync("git", ["init", "--bare", bare], { stdio: "ignore" });
+    return bare;
+  };
+  const pushable = (name: string, branch: string, bare: string) => {
+    const repo = makeCheckout(name);
+    execFileSync("git", ["remote", "add", "origin", bare], { cwd: repo });
+    execFileSync("git", ["checkout", "-b", branch], { cwd: repo });
+    return repo;
+  };
+
+  it("refuses a slot that was never brought up", async () => {
+    await expect(push(context(), 1)).rejects.toThrow(/does not exist/);
+  });
+
+  it("pushes the current branch of every repo to origin", async () => {
+    const bare = remote();
+    const api = pushable("wta", "api-work", bare);
+    const web = pushable("wtw", "web-work", bare);
+    writeState({ api: { worktree: api }, web: { worktree: web } });
+
+    await push(context(), 1);
+
+    const refs = execFileSync(
+      "git",
+      ["--git-dir", bare, "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+      { encoding: "utf8" },
+    );
+    expect(refs.trim().split("\n").sort()).toEqual(["api-work", "web-work"]);
+  });
+
+  it("skips a repo on a detached HEAD with a warning", async () => {
+    const bare = remote();
+    const api = pushable("wta", "api-work", bare);
+    const web = makeCheckout("wtw");
+    execFileSync("git", ["checkout", "--detach", "HEAD"], { cwd: web });
+    writeState({ api: { worktree: api }, web: { worktree: web } });
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await push(context(), 1);
+      expect(warnings.mock.calls.flat().join(" ")).toContain("detached HEAD");
+    } finally {
+      warnings.mockRestore();
+    }
+    const refs = execFileSync(
+      "git",
+      ["--git-dir", bare, "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+      { encoding: "utf8" },
+    );
+    expect(refs.trim()).toBe("api-work");
   });
 });
 
