@@ -558,7 +558,7 @@ describe("volume seeding", () => {
   });
 
   it("copies the main stack's volume into fresh slots and keeps existing data", async () => {
-    await ok(run("docker", ["compose", "-p", "main", "-f", mainCompose(), "up", "-d", "db"]));
+    await ok(run("docker", ["compose", "-p", mainProject, "-f", mainCompose(), "up", "-d", "db"]));
     // pg_isready passes on the bootstrap server, which restarts and drops its socket;
     // a real query only passes on the final server
     await waitFor("main db", async () => {
