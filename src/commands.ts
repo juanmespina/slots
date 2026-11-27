@@ -23,6 +23,7 @@ import {
   setEnvValues,
   type TemplateContext,
 } from "./env.ts";
+import { ensurePrerequisites } from "./preflight.ts";
 import { capture, shell, shellQuote, stream } from "./process.ts";
 import {
   checkoutBranch,
@@ -333,6 +334,7 @@ async function upUnlocked(
     );
   }
   if (branch !== undefined) await assertBranchName(branch);
+  await ensurePrerequisites();
   const services = options.services ?? [];
   // Read-only, and read first so a wrong service name fails before any clone or write.
   const model = await mainComposeModel(config);
@@ -844,6 +846,7 @@ export const down = locked(downUnlocked);
 
 async function downUnlocked(context: CommandContext, slot: number, force: boolean): Promise<void> {
   const { config } = context;
+  await ensurePrerequisites();
   const state = readStateForDown(paths(config, slot, null).root, slot, force);
   const slotPaths = paths(config, slot, state);
   assertNoWorktreeInside(slotPaths.root, state);
@@ -953,6 +956,7 @@ export async function watch(context: CommandContext, slot: number): Promise<void
   const model = readSlotModel(slotPaths.composeFile, slot);
   if (!model) throw new SlotsError(`slot ${slot} has no compose file; run 'slots up' first`);
   assertSlotLinksSafe(context.config, slotPaths, model);
+  await ensurePrerequisites();
   // watch without names builds and starts every service with a develop section;
   // --no-up keeps it to the containers that exist
   const created = [...(await serviceStates(slotPaths.project)).keys()];
@@ -1017,6 +1021,7 @@ export const stop = locked(stopUnlocked);
 async function stopUnlocked(context: CommandContext, slot: number): Promise<void> {
   const slotPaths = paths(context.config, slot, null);
   if (!existsSync(slotPaths.composeFile)) throw neverBroughtUp(slot);
+  await ensurePrerequisites();
   await stream(...compose(slotPaths.project, slotPaths.composeFile, ["stop"]), {
     cwd: slotPaths.root,
   });
@@ -1035,6 +1040,7 @@ async function startUnlocked(context: CommandContext, slot: number): Promise<voi
   const model = readSlotModel(slotPaths.composeFile, slot);
   if (!model) throw neverBroughtUp(slot);
   assertSlotLinksSafe(context.config, slotPaths, model);
+  await ensurePrerequisites();
   const states = await serviceStates(slotPaths.project);
   if (states.size === 0) {
     throw new SlotsError(`slot ${slot} has no containers; run 'slots up ${slot}'`);
@@ -1099,6 +1105,7 @@ export async function push(context: CommandContext, slot: number): Promise<void>
 
 export async function ls(context: CommandContext): Promise<void> {
   const { config } = context;
+  await ensurePrerequisites();
   const projects = JSON.parse(
     await capture("docker", ["compose", "ls", "--all", "--format", "json"]),
   ) as ComposeProject[];
@@ -1247,6 +1254,7 @@ export async function showContext(config: Config, slot: number): Promise<void> {
     return;
   }
 
+  await ensurePrerequisites();
   console.log("repos:");
   for (const [name, dir] of Object.entries(slotPaths.repoDirs)) {
     const label = worktreeOf(state, name)

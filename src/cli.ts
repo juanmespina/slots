@@ -13,7 +13,7 @@ import {
   SlotsError,
 } from "./commands.ts";
 import { loadConfig } from "./config.ts";
-import { doctor, ensurePrerequisites } from "./preflight.ts";
+import { doctor } from "./preflight.ts";
 
 const USAGE = `Usage: slots <command> [slot] [options]
 
@@ -76,8 +76,8 @@ async function main(): Promise<void> {
   if (!commands.has(command)) {
     throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`);
   }
-  if (command !== "push") await ensurePrerequisites(); // push is host git only, no Docker
-
+  // commands call ensurePrerequisites() after their own argument validation, so a bad
+  // argument never pays the Docker probes and a stopped engine reports its real cause
   const slotNumber = (value: string) => {
     if (!/^[0-9]+$/.test(value)) throw new SlotsError(`'${value}' is not a slot number`);
     return Number(value);

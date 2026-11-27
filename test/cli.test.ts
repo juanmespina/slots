@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -78,11 +78,24 @@ describe("other arguments", () => {
     expect(result.stderr).toContain("'up' needs --branch <name> to clone: api");
   });
 
-  it("passes a repeated --worktree to up", async () => {
-    const result = await run("up", "1", "--worktree", "api=x", "--worktree", "api=y");
+  it("rejects a repo given twice with --worktree", async () => {
+    // both paths must resolve to real checkouts, or the test passes on 'folder not found'
+    // without ever reaching the duplicate check
+    execFileSync("git", ["init", "-b", "main"], { cwd: path.join(dir, "api") });
+    const other = path.join(dir, "other");
+    mkdirSync(other);
+    execFileSync("git", ["init", "-b", "main"], { cwd: other });
+    const result = await run(
+      "up",
+      "1",
+      "--worktree",
+      `api=${path.join(dir, "api")}`,
+      "--worktree",
+      `api=${other}`,
+    );
 
     expect(result.code).toBe(1);
-    expect(result.stderr).toContain("folder not found");
+    expect(result.stderr).toContain("repo 'api' is given more than once");
   });
 
   it("rejects an unknown command", async () => {

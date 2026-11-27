@@ -29,6 +29,7 @@ import {
   type CommandContext,
 } from "../src/commands.ts";
 import { loadConfig } from "../src/config.ts";
+import { dockerAvailable } from "./docker.ts";
 
 // Error paths that fail before any container is started.
 let dir: string;
@@ -61,7 +62,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-describe("up", () => {
+describe.skipIf(!dockerAvailable)("up", () => {
   it("rejects an unknown service name before creating the slot", async () => {
     writeFileSync(
       path.join(dir, "docker-compose.yml"),
@@ -181,7 +182,7 @@ function writeState(repos: object): void {
   writeFileSync(path.join(slotFolder(), "slot.json"), JSON.stringify({ repos }));
 }
 
-describe("up with --worktree", () => {
+describe.skipIf(!dockerAvailable)("up with --worktree", () => {
   const upWith = (worktrees: string[], branch?: string) => up(context(), 1, { worktrees, branch });
 
   it("rejects a repo name that slots.yaml does not have", async () => {
@@ -283,7 +284,7 @@ describe("up with --worktree", () => {
   });
 });
 
-describe("down", () => {
+describe.skipIf(!dockerAvailable)("down", () => {
   it("rejects a slot outside 1..maxSlots", async () => {
     await expect(down(context(), 9, false)).rejects.toThrow(SlotsError);
   });
@@ -300,7 +301,7 @@ describe("down", () => {
   });
 });
 
-describe("down with work in a clone", () => {
+describe.skipIf(!dockerAvailable)("down with work in a clone", () => {
   const clone = () => path.join(dir, "slots", "unit", "1", "api");
 
   function git(...args: string[]): void {
@@ -348,7 +349,7 @@ describe("down with work in a clone", () => {
   });
 });
 
-describe("down with a worktree", () => {
+describe.skipIf(!dockerAvailable)("down with a worktree", () => {
   it("keeps the worktree and its uncommitted files, and skips the dirty check", async () => {
     const checkout = makeCheckout("wt");
     writeFileSync(path.join(checkout, "draft.txt"), "uncommitted");
@@ -414,7 +415,7 @@ describe("down with a worktree", () => {
   });
 });
 
-describe("ls with a worktree", () => {
+describe.skipIf(!dockerAvailable)("ls with a worktree", () => {
   it("shows the worktree path and its branch, and 'detached' without one", async () => {
     const checkout = makeCheckout("wt");
     execFileSync("git", ["checkout", "-b", "task"], { cwd: checkout, stdio: "ignore" });
@@ -431,7 +432,7 @@ describe("ls with a worktree", () => {
   });
 });
 
-describe("ls", () => {
+describe.skipIf(!dockerAvailable)("ls", () => {
   it("says 'missing' for a repo folder that does not exist and shows detached HEADs", async () => {
     const ctx = context();
     const slotRoot = path.join(dir, "slots", "unit", "1");
@@ -447,7 +448,7 @@ describe("ls", () => {
   });
 });
 
-describe("down with a folder that is not a clone", () => {
+describe.skipIf(!dockerAvailable)("down with a folder that is not a clone", () => {
   it("refuses a non-empty repo folder without .git unless forced", async () => {
     const ctx = context();
     const folder = path.join(dir, "slots", "unit", "1", "api");
@@ -470,7 +471,7 @@ describe("down with a folder that is not a clone", () => {
   });
 });
 
-describe("ls with a damaged clone", () => {
+describe.skipIf(!dockerAvailable)("ls with a damaged clone", () => {
   it("prints 'unknown' when .git/HEAD is missing instead of aborting", async () => {
     const ctx = context();
     const slotRoot = path.join(dir, "slots", "unit", "1");
@@ -488,7 +489,7 @@ describe("ls with a damaged clone", () => {
   });
 });
 
-describe("down when the repo path is a file", () => {
+describe.skipIf(!dockerAvailable)("down when the repo path is a file", () => {
   it("explains the problem instead of failing with ENOTDIR, and --force still removes the slot", async () => {
     const ctx = context();
     const slotRoot = path.join(dir, "slots", "unit", "1");
@@ -504,7 +505,7 @@ describe("down when the repo path is a file", () => {
   });
 });
 
-describe("watch", () => {
+describe.skipIf(!dockerAvailable)("watch", () => {
   const slotRoot = () => path.join(dir, "slots", "unit", "1");
 
   function writeSlotCompose(service: object): void {
@@ -572,7 +573,7 @@ describe("watch", () => {
   });
 });
 
-describe("stop and start", () => {
+describe.skipIf(!dockerAvailable)("stop and start", () => {
   const slotRoot = () => path.join(dir, "slots", "unit", "1");
 
   it.each([
@@ -626,7 +627,7 @@ describe("stop and start", () => {
   });
 });
 
-describe("slot lock", () => {
+describe.skipIf(!dockerAvailable)("slot lock", () => {
   const lockFile = () => path.join(dir, "slots", "unit", "1.lock");
 
   function writeLock(content: string): void {
@@ -685,7 +686,7 @@ describe("slot lock", () => {
   });
 });
 
-describe("down says what it deletes and keeps", () => {
+describe.skipIf(!dockerAvailable)("down says what it deletes and keeps", () => {
   it("lists volumes, clone folders and worktrees before the hooks run", async () => {
     const checkout = makeCheckout("wt");
     writeState({ api: { worktree: checkout }, web: { branch: "b" } });
@@ -705,7 +706,7 @@ describe("down says what it deletes and keeps", () => {
   });
 });
 
-describe("after an up that failed midway", () => {
+describe.skipIf(!dockerAvailable)("after an up that failed midway", () => {
   // ./api is not a Git repository, so the clone fails after slot.json was written
   it("ls shows the slot as not brought up, and down removes it with a leftover .partial folder", async () => {
     const ctx = context();
