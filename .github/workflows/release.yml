@@ -33,10 +33,18 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: test "$TAG" = "v$(node -p "require('./package.json').version")"
       - run: pnpm pack
+      - name: Smoke-test the tarball
+        run: |
+          mkdir smoke && tar -xzf slots-*.tgz -C smoke
+          cd smoke/package
+          npm install --omit=dev --ignore-scripts
+          node dist/cli.js --help
       - name: Write the checksum
-        run: sha256sum slots-*.tgz > SHA256SUMS
+        env:
+          TAG: ${{ github.ref_name }}
+        run: sha256sum "slots-${TAG#v}.tgz" > SHA256SUMS
       - name: Create the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" slots-*.tgz SHA256SUMS --verify-tag --title "$TAG" --generate-notes
+        run: gh release create "$TAG" "slots-${TAG#v}.tgz" SHA256SUMS --verify-tag --title "$TAG" --generate-notes
