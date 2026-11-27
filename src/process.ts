@@ -103,6 +103,16 @@ export function shell(commandLine: string, options: RunOptions = {}): Promise<vo
  * Quotes a value for the shell that `shell()` uses: cmd.exe on Windows, /bin/sh elsewhere.
  */
 export function shellQuote(value: string, platform: NodeJS.Platform = process.platform): string {
-  if (platform === "win32") return `"${value.replaceAll('"', '""')}"`;
+  if (platform === "win32") {
+    // cmd.exe splits on CR/LF, and a trailing backslash inside quotes escapes the closing
+    // quote during argument parsing. '%' still expands %VAR% inside double quotes, and
+    // there is no way to stop it, so it is rejected outright.
+    if (/[\r\n]/.test(value)) throw new Error("a path cannot contain a newline");
+    if (value.includes("%")) {
+      throw new Error(`a path containing '%' is not supported on Windows: ${value}`);
+    }
+    const escaped = value.replaceAll('"', '""').replace(/\\+$/, (slashes) => slashes + slashes);
+    return `"${escaped}"`;
+  }
   return `'${value.replaceAll("'", "'\\''")}'`;
 }

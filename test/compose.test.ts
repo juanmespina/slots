@@ -651,6 +651,33 @@ describe("read-only .git", () => {
     ]);
   });
 
+  it("marks a .git mount read-only whatever its casing on Windows", () => {
+    const model = withMounts([
+      { type: "bind", source: win("C:", "slots", "2", "worker", ".GIT"), target: "/git" },
+    ]);
+    const result = toSlotCompose(
+      model,
+      options({
+        repos: [
+          {
+            name: "worker",
+            sourcePath: win("C:", "src", "demo", "demo-worker"),
+            slotPath: win("C:", "slots", "2", "worker"),
+            hasGit: true,
+          },
+        ],
+      }),
+    );
+    expect(mounts(result)).toEqual([
+      {
+        type: "bind",
+        source: win("C:", "slots", "2", "worker", ".GIT"),
+        target: "/git",
+        read_only: true,
+      },
+    ]);
+  });
+
   it("adds nothing for a subfolder of the repo", () => {
     const model = withMounts([
       { type: "bind", source: win(sourceRoot, repoNames.worker, "app"), target: "/app" },

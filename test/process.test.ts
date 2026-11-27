@@ -24,6 +24,16 @@ describe("shellQuote", () => {
     expect(shellQuote(String.raw`C:\a b\c`, "win32")).toBe(String.raw`"C:\a b\c"`);
     expect(shellQuote('say "hi"', "win32")).toBe('"say ""hi"""');
   });
+
+  it("rejects cmd.exe values that cannot be quoted safely", () => {
+    expect(() => shellQuote("a\nb", "win32")).toThrow(/newline/);
+    expect(() => shellQuote("a%PATH%b", "win32")).toThrow(/%/);
+  });
+
+  it("doubles a trailing backslash so it cannot escape the closing quote", () => {
+    expect(shellQuote("C:\\dir\\", "win32")).toBe('"C:\\dir\\\\"');
+    expect(shellQuote("C:\\dir\\sub", "win32")).toBe('"C:\\dir\\sub"');
+  });
 });
 
 describe("shell", () => {

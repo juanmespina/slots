@@ -153,7 +153,13 @@ function readOnlyGitMounts(bind: Json, repos: SlotRepo[]): Json[] {
   for (const repo of repos) {
     if (!repo.hasGit) continue;
     const inside = relativeInside(repo.slotPath, source);
-    if (inside?.[0] === ".git") {
+    // .git casing matters on a case-insensitive filesystem: C:\repo\.GIT is the same folder
+    const isGit =
+      inside?.[0] !== undefined &&
+      (flavorOf(repo.slotPath) === path.win32
+        ? inside[0].toLowerCase() === ".git"
+        : inside[0] === ".git");
+    if (isGit) {
       bind.read_only = true;
       continue;
     }
