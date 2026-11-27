@@ -549,10 +549,12 @@ describe("up with a service name", () => {
 describe("volume seeding", () => {
   const mainCompose = () => path.join(main, "docker-compose.yml");
   const seedFile = () => path.join(main, "slots-seed.yaml");
+  // a real project named "main" could live on a developer machine; never collide with it
+  const mainProject = `${id}-main`;
 
   afterEach(async () => {
     for (const slot of [1, 2]) await slots("down", String(slot), "--force");
-    await run("docker", ["compose", "-p", "main", "-f", mainCompose(), "down", "-v"]);
+    await run("docker", ["compose", "-p", mainProject, "-f", mainCompose(), "down", "-v"]);
   });
 
   it("copies the main stack's volume into fresh slots and keeps existing data", async () => {
@@ -584,11 +586,11 @@ describe("volume seeding", () => {
       ]),
     );
     // a stopped source gives a clean copy instead of a crash-recovery image
-    await ok(run("docker", ["compose", "-p", "main", "-f", mainCompose(), "stop", "db"]));
+    await ok(run("docker", ["compose", "-p", mainProject, "-f", mainCompose(), "stop", "db"]));
 
-    // slot 1 seeds with the default source (the compose project name, 'main' here)
+    // slot 1 seeds with an explicit source project matching the stack that is running
     const base = readFileSync(configFile, "utf8");
-    writeFileSync(seedFile(), `${base}\nvolumes: { copy: [db_data] }\n`);
+    writeFileSync(seedFile(), `${base}\nvolumes: { copy: [db_data], from: ${mainProject} }\n`);
     const one = await run("node", [
       cli,
       "up",
@@ -599,12 +601,12 @@ describe("volume seeding", () => {
       seedFile(),
     ]);
     expect(one.code, describeResult(one)).toBe(0);
-    expect(one.stdout).toContain("db_data: copied main_db_data");
+    expect(one.stdout).toContain(`db_data: copied ${mainProject}_db_data`);
     await waitForPostgres(1);
     expect(await psql(1, "select v from t")).toBe("main");
 
-    // slot 2 seeds with an explicit 'volumes.from'
-    writeFileSync(seedFile(), `${base}\nvolumes: { copy: true, from: main }\n`);
+    // slot 2 seeds with copy:true (every named volume)
+    writeFileSync(seedFile(), `${base}\nvolumes: { copy: true, from: ${mainProject} }\n`);
     const two = await run("node", [
       cli,
       "up",
