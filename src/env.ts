@@ -168,6 +168,7 @@ async function setEnvFile(
   // rename replaces a link planted at `file` instead of following it; "wx" refuses an existing temp name
   const temporary = `${file}.slots-${process.pid}.tmp`;
   await rm(temporary, { force: true });
-  await writeFile(temporary, lines.join(eol) + eol, { flag: "wx" });
+  // mode 0600: .env files hold secrets; the umask default would make them world-readable
+  await writeFile(temporary, lines.join(eol) + eol, { flag: "wx", mode: 0o600 });
   await rename(temporary, file);
 }

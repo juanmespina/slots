@@ -710,7 +710,8 @@ describe("after an up that failed midway", () => {
   it("ls shows the slot as not brought up, and down removes it with a leftover .partial folder", async () => {
     const ctx = context();
     await expect(up(ctx, 1, { branch: "b" })).rejects.toThrow(/git clone/);
-    expect(existsSync(path.join(slotFolder(), "slot.json"))).toBe(true);
+    // slot.json is written only after clones succeed, so a failed up leaves none
+    expect(existsSync(path.join(slotFolder(), "slot.json"))).toBe(false);
     mkdirSync(path.join(slotFolder(), "api.partial"));
     writeFileSync(path.join(slotFolder(), "api.partial", "half.txt"), "x");
     const lines: string[] = [];

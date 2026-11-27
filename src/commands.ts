@@ -1,6 +1,6 @@
 import { createSocket } from "node:dgram";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -169,11 +169,18 @@ async function withSlotLock<T>(
 ): Promise<T> {
   const base = path.join(config.slotsDir, config.name);
   const file = path.join(base, `${slot}.lock`);
+  const temp = `${file}.${process.pid}.tmp`;
   await mkdir(base, { recursive: true });
   for (;;) {
     try {
-      const handle = await open(file, "wx");
-      await handle.writeFile(String(process.pid)).finally(() => handle.close());
+      // link() is atomic: the lock is never visible while still empty, so a concurrent
+      // command cannot mistake a just-created file for a stale one
+      await writeFile(temp, String(process.pid));
+      try {
+        await link(temp, file);
+      } finally {
+        await rm(temp, { force: true });
+      }
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -189,7 +196,8 @@ async function withSlotLock<T>(
   try {
     return await command();
   } finally {
-    await rm(file, { force: true });
+    // only the owner removes the lock: a displaced process must not delete someone else's
+    if (lockOwner(file) === process.pid) await rm(file, { force: true });
   }
 }
 
@@ -351,6 +359,7 @@ async function upUnlocked(
       }),
     ),
   };
+  // every switching clone is validated before any is deleted, so a failure leaves them all
   const switching = cloneToWorktreeSwitches(slot, root, readState(root, slot), wanted);
   for (const name of switching) {
     const dir = path.join(root, name);
@@ -368,14 +377,15 @@ async function upUnlocked(
         `[${name}] the clone has ${problems.join(" and ")}; commit and push from ${dir}, or run 'slots down ${slot}'`,
       );
     }
-    await removeClone(dir);
+  }
+  for (const name of switching) {
+    await removeClone(path.join(root, name));
     console.log(`[${name}] removed the clone; using worktree ${worktrees.get(name)}`);
   }
 
   const slotPaths = paths(config, slot, wanted);
   const templates = templateContext(config, slot, slotPaths.repoDirs);
   await mkdir(root, { recursive: true });
-  await writePrivateFile(slotPaths.stateFile, JSON.stringify(wanted, null, 2) + "\n");
 
   const environments = new Map<string, Record<string, string>>();
   for (const repo of config.repos) {
@@ -448,6 +458,10 @@ async function upUnlocked(
     const result = await checkoutBranch(dir, repo.path, branch as string, repo.branchFrom);
     console.log(`[${repo.name}] branch ${branch} (${result})`);
   }
+
+  // written only after the clones and branches above succeeded, so a mid-up failure never
+  // leaves slot.json claiming a mode or branch the folders do not have
+  await writePrivateFile(slotPaths.stateFile, JSON.stringify(wanted, null, 2) + "\n");
 
   // running containers may have created a link since the first check
   assertCloneLinksSafe(slotModel, slotRepos);
@@ -593,32 +607,30 @@ const waitExclusions = (config: Config) =>
       .map(([name]) => name),
   );
 
-// a `wait: false` service is excluded from --wait; report it once its health settles.
-// Right after `up` health still reads 'starting', so poll briefly for a settled result.
+// a `wait: false` service is excluded from --wait; its current status is reported once,
+// without waiting for a health result
 async function warnUnhealthy(
   slotPaths: ReturnType<typeof paths>,
   skip: ReadonlySet<string>,
 ): Promise<void> {
   if (skip.size === 0) return;
-  {
-    const out = await capture(
-      ...compose(slotPaths.project, slotPaths.composeFile, [
-        "ps",
-        "--format",
-        "{{.Service}} {{.Health}}",
-      ]),
-    );
-    const health = new Map(
-      out
-        .split("\n")
-        .map((line) => line.trim().split(/\s+/))
-        .filter((entry): entry is [string, string] => entry.length === 2 && entry[0] !== ""),
-    );
-    for (const name of skip) {
-      const status = health.get(name);
-      if (status === "unhealthy" || status === "starting") {
-        console.warn(`${name} reports '${status}'; health wait disabled`);
-      }
+  const out = await capture(
+    ...compose(slotPaths.project, slotPaths.composeFile, [
+      "ps",
+      "--format",
+      "{{.Service}} {{.Health}}",
+    ]),
+  );
+  const health = new Map(
+    out
+      .split("\n")
+      .map((line) => line.trim().split(/\s+/))
+      .filter((entry): entry is [string, string] => entry.length === 2 && entry[0] !== ""),
+  );
+  for (const name of skip) {
+    const status = health.get(name);
+    if (status === "unhealthy" || status === "starting") {
+      console.warn(`${name} reports '${status}'; health wait disabled`);
     }
   }
 }
@@ -728,19 +740,38 @@ function notACloneProblem(dir: string): string | null {
   return readdirSync(dir).length > 0 ? "folder is not empty but is not a git clone" : null;
 }
 
-// Looks at the folders inside the slot folder, which are the ones `down` deletes. The state only
-// decides how a folder without a clone is judged, so a wrong state cannot hide a dirty clone.
+// Repo folders that exist inside the slot: the repos slots.yaml knows, plus any other folder
+// there (a repo removed from the config, or a leftover `*.partial` clone excluded as junk).
+function repoFolderNames(root: string, repoNames: string[], state: SlotState | null): Set<string> {
+  const names = new Set(repoNames);
+  for (const name of Object.keys(state?.repos ?? {})) names.add(name);
+  if (existsSync(root)) {
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (entry.isDirectory() && !entry.name.endsWith(".partial")) names.add(entry.name);
+    }
+  }
+  return names;
+}
+
+// Looks at the folders inside the slot folder, which are the ones `down` deletes — including
+// clones of repos since removed from slots.yaml. The state only decides how a folder without
+// a clone is judged, so a wrong state cannot hide a dirty clone.
 async function blockers(
   root: string,
   repoNames: string[],
   state: SlotState | null,
 ): Promise<string[]> {
   const problems: string[] = [];
-  for (const name of repoNames) {
+  const names = repoFolderNames(root, repoNames, state);
+  for (const name of names) {
     const dir = path.join(root, name);
     if (!existsSync(path.join(dir, ".git"))) {
       const problem = worktreeOf(state, name) ? null : notACloneProblem(dir);
       if (problem) problems.push(`${name}: ${problem}`);
+      continue;
+    }
+    if ((await hostGitOrNull(dir, "rev-parse", "--git-dir")) === null) {
+      problems.push(`${name}: the .git data is unreadable; inspect ${dir}`);
       continue;
     }
     if (await isDirty(dir)) problems.push(`${name}: uncommitted changes`);
@@ -793,12 +824,16 @@ async function printLosses(
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean);
-  const names = config.repos.map((repo) => repo.name);
-  const clones = names
+  const names = repoFolderNames(
+    slotPaths.root,
+    config.repos.map((repo) => repo.name),
+    state,
+  );
+  const clones = [...names]
     .filter((name) => !worktreeOf(state, name))
     .map((name) => path.join(slotPaths.root, name))
     .filter((dir) => existsSync(dir));
-  const worktrees = names.flatMap((name) => worktreeOf(state, name) ?? []);
+  const worktrees = [...names].flatMap((name) => worktreeOf(state, name) ?? []);
   const list = (items: string[]) => (items.length > 0 ? items.join(", ") : "none");
   console.log(`volumes to delete: ${list(volumes)}`);
   console.log(`clone folders to delete: ${list(clones)}`);
@@ -831,7 +866,8 @@ async function downUnlocked(context: CommandContext, slot: number, force: boolea
   await printLosses(config, slotPaths, state);
 
   const templates = templateContext(config, slot, slotPaths.repoDirs);
-  for (const hook of config.hooks.onDown) {
+  // no slot folder means nothing was brought up: the hooks' cwd would not exist
+  for (const hook of existsSync(slotPaths.root) ? config.hooks.onDown : []) {
     try {
       await shell(renderTemplate(hook, templates, shellQuote), { cwd: slotPaths.root });
     } catch (error) {
@@ -926,12 +962,21 @@ export async function watch(context: CommandContext, slot: number): Promise<void
   const bakeOff = buildReadAllowances(model).length > 0;
   const pidFile = path.join(slotPaths.root, "watch.pid");
   await writeFile(pidFile, String(process.pid));
+  // SIGINT/SIGTERM exit without running `finally`, so clean the pid file there too;
+  // otherwise a later `down` could kill an unrelated process that reused the id
+  const onSignal = () => {
+    void rm(pidFile, { force: true }).finally(() => process.exit(130));
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
   try {
     await stream(
       ...compose(slotPaths.project, slotPaths.composeFile, ["watch", "--no-up", ...created]),
       { cwd: slotPaths.root, ...(bakeOff ? { env: BAKE_ENTITLEMENTS_OFF } : {}) },
     );
   } finally {
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
     await rm(pidFile, { force: true });
   }
 }
@@ -945,7 +990,9 @@ async function stopWatch(root: string): Promise<void> {
   } catch {
     // no pid file: nothing was watching
   }
-  if (pid && isProcessAlive(pid)) {
+  // a junk value like -1 would signal whole process groups on POSIX, and pid is never this
+  // process (a stale file could name a recycled id; at least it cannot be ourselves)
+  if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && isProcessAlive(pid)) {
     if (process.platform === "win32") {
       await capture("taskkill", ["/PID", String(pid), "/T", "/F"]).catch(() => {});
     } else {
