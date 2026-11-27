@@ -643,6 +643,14 @@ describe("read-only .git", () => {
     ]);
   });
 
+  it("nests the target when the filesystem root is mounted", () => {
+    const model = withMounts([{ type: "bind", source: "/", target: "/host" }]);
+    expect(mounts(toSlotCompose(model, gitOptions()))).toEqual([
+      { type: "bind", source: "/", target: "/host" },
+      gitMount("worker", "/host/home/dev/.slots/demo/2/worker/.git"),
+    ]);
+  });
+
   it("adds nothing for a subfolder of the repo", () => {
     const model = withMounts([
       { type: "bind", source: win(sourceRoot, repoNames.worker, "app"), target: "/app" },

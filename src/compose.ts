@@ -66,8 +66,10 @@ function relativeInside(parent: string, child: string): string[] | null {
   const parentKey = comparable(parent, flavor);
   const childKey = comparable(child, flavor);
   if (childKey === parentKey) return [];
-  if (!childKey.startsWith(parentKey + flavor.sep)) return null;
-  const rest = flavor.normalize(child).slice(parentKey.length + 1);
+  // a parent that already ends in a separator ("/", "C:\") must not get a second one
+  const prefix = parentKey.endsWith(flavor.sep) ? parentKey : parentKey + flavor.sep;
+  if (!childKey.startsWith(prefix)) return null;
+  const rest = flavor.normalize(child).slice(prefix.length);
   return rest.split(/[\\/]+/).filter(Boolean);
 }
 
