@@ -82,7 +82,8 @@ export function stream(command: string, args: string[], options: RunOptions = {}
         if (tail.length > STREAM_TAIL) tail.shift();
       }
       if (code === 0) return resolve();
-      reject(new ProcessError(`${command} ${args.join(" ")}`, code, tail.join("\n")));
+      // a close with no code after a kill means the timeout fired
+      reject(new ProcessError(`${command} ${args.join(" ")}`, code, tail.join("\n"), child.killed));
     });
   });
 }

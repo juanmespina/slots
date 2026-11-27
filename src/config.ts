@@ -22,15 +22,17 @@ const repoSchema = z.strictObject({
   commands: z.record(z.string(), z.string()).default({}),
 });
 
+// a docker size (512m, 2g); the value is not validated further — compose reports bad units
+const memoryLimit = z
+  .string()
+  .regex(/^\d+(\.\d+)?[kmgt]?b?$/i, "memory must look like 512m or 2g")
+  .optional();
+
 const configSchema = z.strictObject({
   name: identifier,
   compose: z.string().min(1).default("./docker-compose.yml"),
-  // docker size (512m, 2g); the value is not validated further — compose reports bad units
   maxSlots: z.number().int().min(1).max(99).default(3),
-  memory: z
-    .string()
-    .regex(/^\d+(\.\d+)?[kmgt]?b?$/i, "memory must look like 512m or 2g")
-    .optional(),
+  memory: memoryLimit,
   portStep: z.number().int().min(1).default(100),
   slotsDir: z.string().min(1).default("~/.slots"),
   repos: z.array(repoSchema).min(1),
@@ -47,10 +49,7 @@ const configSchema = z.strictObject({
       z.string(),
       z.strictObject({
         wait: z.boolean().default(true),
-        memory: z
-          .string()
-          .regex(/^\d+(\.\d+)?[kmgt]?b?$/i, "memory must look like 512m or 2g")
-          .optional(),
+        memory: memoryLimit,
       }),
     )
     .prefault({}),
@@ -122,8 +121,12 @@ export function loadConfig(file: string, home: string = homedir()): Config {
   let text: string;
   try {
     text = readFileSync(absoluteFile, "utf8");
-  } catch {
-    throw new ConfigError(`config file not found: ${absoluteFile}`);
+  } catch (error) {
+    // only ENOENT means "not found"; a denied or wrong-kind path should say what it is
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new ConfigError(`config file not found: ${absoluteFile}`);
+    }
+    throw new ConfigError(`cannot read ${absoluteFile}: ${(error as Error).message}`);
   }
 
   let raw: unknown;

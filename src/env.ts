@@ -47,7 +47,7 @@ const exists = (file: string) => {
 function insideRepo(repoDir: string, relative: string): string {
   const resolved = path.resolve(repoDir, relative);
   const back = path.relative(repoDir, resolved);
-  if (back === "" || back.startsWith("..") || path.isAbsolute(back)) {
+  if (back === "" || back === ".." || back.startsWith(`..${path.sep}`) || path.isAbsolute(back)) {
     throw new EnvError(`env file '${relative}' must be a file inside the repo`);
   }
   return resolved;
@@ -119,19 +119,27 @@ export async function setEnvValues(
   copiedFiles: string[] = [],
 ): Promise<void> {
   if (Object.keys(values).length === 0) return;
-  for (const relative of new Set(copiedFiles.filter((name) => name !== ".env"))) {
+  // ./.env and .env are the same file; .env itself is always handled by the call below
+  const others = new Set(
+    copiedFiles.map((name) => path.normalize(name)).filter((name) => name !== ".env"),
+  );
+  for (const relative of others) {
     const target = insideRepo(repoDir, relative);
     assertNoSymlinks(repoDir, target);
     const text = await readFile(target, "utf8");
     const present = Object.fromEntries(
       Object.entries(values).filter(([key]) =>
-        text.split(/\r?\n/).some((line) => line.startsWith(`${key}=`)),
+        text.split(/\r?\n/).some((line) => keyLine(key).test(line)),
       ),
     );
     await setEnvFile(repoDir, target, present, context);
   }
   await setEnvFile(repoDir, path.join(repoDir, ".env"), values, context);
 }
+
+// matches 'KEY=' and 'export KEY=' at the start of a line
+const keyLine = (key: string) =>
+  new RegExp(`^(export[ \\t]+)?${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}=`);
 
 async function setEnvFile(
   repoDir: string,
@@ -154,7 +162,7 @@ async function setEnvFile(
   const lines = text === "" ? [] : text.replace(/(\r?\n)$/, "").split(/\r?\n/);
   for (const [key, template] of entries) {
     const line = `${key}=${renderTemplate(template, context)}`;
-    const index = lines.findIndex((existing) => existing.startsWith(`${key}=`));
+    const index = lines.findIndex((existing) => keyLine(key).test(existing));
     if (index === -1) {
       lines.push(line);
       continue;
@@ -162,7 +170,7 @@ async function setEnvFile(
     lines[index] = line;
     // a repeated key would keep its later value and win over ours, so drop the rest
     for (let i = lines.length - 1; i > index; i--) {
-      if (lines[i]?.startsWith(`${key}=`)) lines.splice(i, 1);
+      if (lines[i] !== undefined && keyLine(key).test(lines[i] as string)) lines.splice(i, 1);
     }
   }
   // rename replaces a link planted at `file` instead of following it; "wx" refuses an existing temp name
@@ -170,5 +178,10 @@ async function setEnvFile(
   await rm(temporary, { force: true });
   // mode 0600: .env files hold secrets; the umask default would make them world-readable
   await writeFile(temporary, lines.join(eol) + eol, { flag: "wx", mode: 0o600 });
-  await rename(temporary, file);
+  try {
+    await rename(temporary, file);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
 }
