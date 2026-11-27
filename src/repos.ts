@@ -6,6 +6,8 @@ import { capture } from "./process.ts";
 const hostGit = (cwd: string, ...args: string[]) =>
   capture("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], {
     cwd,
+    // LC_ALL keeps git's messages in English so error matching works on localized systems
+    env: { ...process.env, LC_ALL: "C" },
   });
 
 export async function hostGitOrNull(cwd: string, ...args: string[]): Promise<string | null> {
@@ -58,15 +60,19 @@ export async function cloneRepo(
     await hostGit(partial, "config", "core.protectNTFS", protect ?? "false");
   }
   // --no-checkout left the index empty; read-tree fills it without touching the worktree,
-  // so the skip-worktree marks can go in before the checkout writes any file
-  await hostGit(partial, "read-tree", "HEAD");
-  if (skipPaths.length > 0) {
-    await hostGit(partial, "update-index", "--skip-worktree", "--", ...skipPaths);
+  // so the skip-worktree marks can go in before the checkout writes any file. An empty
+  // source repo has no HEAD at all, so there is nothing to read or check out.
+  if (await refExists(partial, "HEAD")) {
+    await hostGit(partial, "read-tree", "HEAD");
+    if (skipPaths.length > 0) {
+      await hostGit(partial, "update-index", "--skip-worktree", "--", ...skipPaths);
+    }
+    await hostGit(partial, "checkout", "-f", "HEAD");
   }
-  await hostGit(partial, "checkout", "-f", "HEAD");
 
   const initial = await hostGitOrNull(partial, "symbolic-ref", "--short", "--quiet", "HEAD");
-  if (initial) {
+  // an empty repo has the symbolic ref but no commit to detach from or delete
+  if (initial && (await refExists(partial, "HEAD"))) {
     await hostGit(partial, "checkout", "--detach");
     await hostGit(partial, "branch", "-D", initial);
   }
@@ -78,23 +84,15 @@ export async function cloneRepo(
 
   const originUrl = await hostGitOrNull(source, "remote", "get-url", "origin");
   if (originUrl) {
-    const stale = (
-      await hostGit(partial, "for-each-ref", "--format=%(refname)", "refs/remotes/origin")
-    )
-      .split("\n")
-      .filter(Boolean);
-    for (const ref of stale) await hostGit(partial, "update-ref", "-d", ref);
-    await hostGit(partial, "remote", "set-url", "origin", originUrl);
+    // dropping the remote deletes every origin/* ref at once; update-ref per ref costs one
+    // process each, which is seconds on a repo with hundreds of branches
+    await hostGit(partial, "remote", "remove", "origin");
+    await hostGit(partial, "remote", "add", "origin", originUrl);
     for (const branch of new Set(mirror)) {
       const ref = `refs/remotes/origin/${branch}`;
-      try {
-        await hostGit(partial, "fetch", "--no-tags", source, `+${ref}:${ref}`);
-      } catch (error) {
-        if (!(error instanceof Error) || !/couldn't find remote ref/.test(error.message)) {
-          throw error;
-        }
-        // the main checkout has no such remote-tracking ref: the branch is created later
-      }
+      // checked instead of matching the fetch error text, which is locale-dependent
+      if (!(await refExists(source, ref))) continue;
+      await hostGit(partial, "fetch", "--no-tags", source, `+${ref}:${ref}`);
     }
   }
   await rename(partial, dest);
@@ -120,7 +118,20 @@ export async function checkoutBranch(
   }
   const localInMain = await mainBranchHead(source, branch);
   if (localInMain) {
-    await hostGit(dir, "checkout", "-b", branch, "--no-track", localInMain);
+    // an older clone may not hold the object; fetch the branch ref into a temp branch first
+    let start = localInMain;
+    if (!(await refExists(dir, `${localInMain}^{commit}`))) {
+      await hostGit(
+        dir,
+        "fetch",
+        "--no-tags",
+        source,
+        `+refs/heads/${branch}:refs/heads/__slots-fetch`,
+      );
+      start = "__slots-fetch";
+    }
+    await hostGit(dir, "checkout", "-b", branch, "--no-track", start);
+    if (start !== localInMain) await hostGit(dir, "branch", "-D", start);
     return "reused";
   }
   const startPoint = await resolveStartPoint(dir, source, branchFrom);
@@ -152,9 +163,12 @@ export async function isDirty(dir: string): Promise<boolean> {
   return (await hostGit(dir, "status", "--porcelain")).trim() !== "";
 }
 
-/** Commits on any local branch that no remote-tracking ref contains. */
+/** Commits on any local branch — or a detached HEAD — that no remote-tracking ref contains. */
 export async function unpushedCommits(dir: string): Promise<string[]> {
-  const out = await hostGit(dir, "log", "--branches", "--not", "--remotes", "--oneline");
+  // a detached HEAD's commits live on no branch; they count as unpushed too
+  const head =
+    (await refExists(dir, "HEAD")) && (await readHeadBranch(dir)) === null ? ["HEAD"] : [];
+  const out = await hostGit(dir, "log", "--branches", ...head, "--not", "--remotes", "--oneline");
   return out.split("\n").filter(Boolean);
 }
 

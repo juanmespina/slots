@@ -147,6 +147,15 @@ describe("host git in a clone a container could write to", () => {
   });
 });
 
+describe("cloneRepo on an empty source repo", () => {
+  it("clones a repo whose HEAD is unborn", async () => {
+    const empty = path.join(root, "empty");
+    git(root, "init", "-b", "main", empty);
+    await cloneRepo(empty, slotDir);
+    expect(existsSync(path.join(slotDir, ".git"))).toBe(true);
+  });
+});
+
 describe("checkoutBranch", () => {
   it("creates a missing branch from origin/branchFrom", async () => {
     await cloneRepo(main, slotDir, ["develop"]);
@@ -195,6 +204,18 @@ describe("checkoutBranch", () => {
     expect(await readHeadBranch(slotDir)).toBe("feature/remote");
   });
 
+  it("fetches the branch commit when an old clone does not have the object", async () => {
+    await cloneRepo(main, slotDir, ["develop"]);
+    git(main, "checkout", "-b", "feature/x");
+    const head = commit(main, "d.txt", "new work after the clone");
+
+    const result = await checkoutBranch(slotDir, main, "feature/x", "develop");
+
+    expect(result).toBe("reused");
+    expect(git(slotDir, "rev-parse", "HEAD")).toBe(head);
+    expect(await readHeadBranch(slotDir)).toBe("feature/x");
+  });
+
   it("fails clearly when branchFrom does not exist", async () => {
     await cloneRepo(main, slotDir);
     await expect(checkoutBranch(slotDir, main, "feature/x", "nope")).rejects.toThrow(
@@ -240,6 +261,14 @@ describe("unpushedCommits", () => {
     commit(slotDir, "work.txt", "slot work");
     git(slotDir, "push", "origin", "feature/x");
     expect(await unpushedCommits(slotDir)).toEqual([]);
+  });
+
+  it("counts a commit made on a detached HEAD", async () => {
+    await cloneRepo(main, slotDir, ["develop"]);
+    await checkoutBranch(slotDir, main, "feature/x", "develop");
+    git(slotDir, "checkout", "--detach", "HEAD");
+    commit(slotDir, "work.txt", "detached work");
+    expect(await unpushedCommits(slotDir)).toHaveLength(1);
   });
 });
 
