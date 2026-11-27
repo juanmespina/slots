@@ -308,6 +308,7 @@ function warnShiftedPorts(
     for (const file of repo.env.copy) {
       const target = path.join(repoDirs[repo.name] as string, file);
       if (!existsSync(target)) continue;
+      assertNoSymlinks(repoDirs[repo.name] as string, target);
       for (const { key, port } of findPortReferences(readFileSync(target, "utf8"), ports, skip)) {
         console.warn(
           `[${repo.name}] ${file}: ${key} contains port ${port}, which slot ${slot} publishes as ${port + slot * config.portStep}; use {port:${port}} in env.set`,
@@ -338,6 +339,14 @@ async function upUnlocked(
   const services = options.services ?? [];
   // Read-only, and read first so a wrong service name fails before any clone or write.
   const model = await mainComposeModel(config);
+  // a typo'd service key under services: would otherwise be silently ignored
+  const unknownKeys = Object.keys(config.services).filter((name) => !(name in model.services));
+  if (unknownKeys.length > 0) {
+    throw new SlotsError(
+      `slots.yaml services: unknown service(s): ${unknownKeys.join(", ")}` +
+        ` (services: ${Object.keys(model.services).join(", ")})`,
+    );
+  }
   const starting = servicesToStart(model, services);
   const shared = findSharedResources(
     model,
@@ -448,12 +457,14 @@ async function upUnlocked(
   assertCloneLinksSafe(slotModel, slotRepos);
   await writePrivateFile(slotPaths.composeFile, JSON.stringify(slotModel, null, 2) + "\n");
   await capture(...compose(slotPaths.project, slotPaths.composeFile, ["config", "--quiet"]));
-  // ponytail: a running slot holds its own ports, so the check is skipped then; a port added
-  // while it runs and taken by another program surfaces as Docker's own error instead.
-  const running = await capture(
-    ...compose(slotPaths.project, slotPaths.composeFile, ["ps", "--quiet"]),
+  // a running or paused container holds its own ports, so only services without one are
+  // checked (a partial-stack up must still check the services it is about to create)
+  const states = await serviceStates(slotPaths.project);
+  const candidates = starting ?? new Set(Object.keys(slotModel.services));
+  const notRunning = new Set(
+    [...candidates].filter((name) => !["running", "paused"].includes(states.get(name) ?? "")),
   );
-  if (running.trim() === "") await assertPortsFree(slotModel, starting);
+  await assertPortsFree(slotModel, notRunning);
 
   for (const repo of cloned) {
     const dir = slotPaths.repoDirs[repo.name] as string;
@@ -548,6 +559,8 @@ async function seedVolumes(
       "create",
       "--label",
       `com.docker.compose.project=${project}`,
+      "--label",
+      `com.docker.compose.volume=${name}`,
       dstVolume,
     ]);
     const out = await capture("docker", [
@@ -702,8 +715,16 @@ export async function assertPortsFree(
       const host =
         typeof port.host_ip === "string" && port.host_ip !== "" ? port.host_ip : "0.0.0.0";
       const number = Number(port.published);
-      const error = await bindError(protocol, number, host);
-      if (error) problems.push(`${name}: ${host}:${number}/${protocol} (${error})`);
+      // a wildcard publish binds both families; probing only 0.0.0.0 misses IPv6-only
+      // listeners, and a machine without IPv6 answers EADDRNOTAVAIL which is not a conflict
+      const probes = host === "0.0.0.0" || host === "::" ? [host, "::"] : [host];
+      for (const probe of new Set(probes)) {
+        const error = await bindError(protocol, number, probe);
+        if (error && error !== "EADDRNOTAVAIL") {
+          problems.push(`${name}: ${host}:${number}/${protocol} (${error})`);
+          break;
+        }
+      }
     }
   }
   if (problems.length > 0) {
@@ -1074,9 +1095,9 @@ async function worktreeLabel(dir: string): Promise<string> {
 }
 
 async function branchLabel(dir: string): Promise<string> {
-  if (!existsSync(path.join(dir, ".git", "HEAD"))) {
-    return existsSync(path.join(dir, ".git")) ? "unknown" : "missing";
-  }
+  if (!existsSync(path.join(dir, ".git"))) return "missing";
+  // a corrupt .git or unborn HEAD is 'unknown'; only a real detached commit is '(detached)'
+  if ((await hostGitOrNull(dir, "rev-parse", "--verify", "HEAD")) === null) return "unknown";
   return (await readHeadBranch(dir)) ?? "(detached)";
 }
 
@@ -1093,6 +1114,10 @@ export async function push(context: CommandContext, slot: number): Promise<void>
   }
   for (const repo of config.repos) {
     const dir = slotPaths.repoDirs[repo.name] as string;
+    if (!existsSync(dir)) {
+      console.warn(`[${repo.name}] ${dir} does not exist; skipping`);
+      continue;
+    }
     const branch = await readHeadBranch(dir);
     if (branch === null) {
       console.warn(`[${repo.name}] ${dir} is on a detached HEAD; check out a branch, skipping`);
@@ -1141,10 +1166,14 @@ export async function ls(context: CommandContext): Promise<void> {
       );
     }
     if (existsSync(slotPaths.composeFile)) {
-      const model = JSON.parse(await readFile(slotPaths.composeFile, "utf8")) as ComposeModel;
-      // services that never had a container keep their port hidden: it was never bound
-      const created = new Set((await serviceStates(slotPaths.project)).keys());
-      for (const line of describePorts(model, created)) console.log(`  ${line}`);
+      try {
+        const model = JSON.parse(await readFile(slotPaths.composeFile, "utf8")) as ComposeModel;
+        // services that never had a container keep their port hidden: it was never bound
+        const created = new Set((await serviceStates(slotPaths.project)).keys());
+        for (const line of describePorts(model, created)) console.log(`  ${line}`);
+      } catch {
+        console.log(`  (could not read ${slotPaths.composeFile})`);
+      }
     }
   }
 }

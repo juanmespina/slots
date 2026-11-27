@@ -436,8 +436,24 @@ describe.skipIf(!dockerAvailable)("ls", () => {
   it("says 'missing' for a repo folder that does not exist and shows detached HEADs", async () => {
     const ctx = context();
     const slotRoot = path.join(dir, "slots", "unit", "1");
-    mkdirSync(path.join(slotRoot, "web", ".git"), { recursive: true });
-    writeFileSync(path.join(slotRoot, "web", ".git", "HEAD"), "0123456789abcdef\n");
+    const web = path.join(slotRoot, "web");
+    mkdirSync(web, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: web, stdio: "ignore" });
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "x",
+      ],
+      { cwd: web, stdio: "ignore" },
+    );
+    execFileSync("git", ["checkout", "--detach"], { cwd: web, stdio: "ignore" });
     const lines: string[] = [];
     vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
 
@@ -479,6 +495,20 @@ describe.skipIf(!dockerAvailable)("ls with a damaged clone", () => {
     const ok = path.join(slotRoot, "web");
     mkdirSync(ok, { recursive: true });
     execFileSync("git", ["init", "-b", "ok"], { cwd: ok, stdio: "ignore" });
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "x",
+      ],
+      { cwd: ok, stdio: "ignore" },
+    );
     const lines: string[] = [];
     vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
 
