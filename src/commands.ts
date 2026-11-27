@@ -1,10 +1,7 @@
-import { createSocket } from "node:dgram";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { link, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { z } from "zod";
 import {
   asObject,
   buildReadAllowances,
@@ -16,13 +13,7 @@ import {
   type SlotRepo,
 } from "./compose.ts";
 import { loadConfig, type Config } from "./config.ts";
-import {
-  copyEnvFiles,
-  findPortReferences,
-  renderTemplate,
-  setEnvValues,
-  type TemplateContext,
-} from "./env.ts";
+import { copyEnvFiles, findPortReferences, renderTemplate, setEnvValues } from "./env.ts";
 import { ensurePrerequisites } from "./preflight.ts";
 import { capture, shell, shellQuote, stream } from "./process.ts";
 import {
@@ -34,75 +25,31 @@ import {
   removeClone,
   unpushedCommits,
 } from "./repos.ts";
+import {
+  BAKE_ENTITLEMENTS_OFF,
+  compose,
+  mainComposeModel,
+  readSlotModel,
+  serviceStates,
+} from "./docker.ts";
+import { SlotsError } from "./errors.ts";
+import { isProcessAlive, locked } from "./lock.ts";
+import { assertPortsFree, describePorts, servicePorts } from "./ports.ts";
 import { assertNoSymlinks } from "./safefs.ts";
+import {
+  assertSlot,
+  paths,
+  readState,
+  templateContext,
+  worktreeOf,
+  writePrivateFile,
+  type CommandContext,
+  type SlotState,
+} from "./state.ts";
 
-export class SlotsError extends Error {
-  override name = "SlotsError";
-}
-
-export interface CommandContext {
-  config: Config;
-}
-
-// What `up` recorded for each repo: a worktree path, or the branch of a clone slots owns.
-const repoStateSchema = z.union([
-  z.strictObject({ worktree: z.string().min(1) }),
-  z.strictObject({ branch: z.string() }),
-]);
-// `config` is the slots.yaml `up` used; slots made before it was recorded have none.
-const stateSchema = z.strictObject({
-  repos: z.record(z.string(), repoStateSchema),
-  config: z.string().min(1).optional(),
-});
-type SlotState = z.infer<typeof stateSchema>;
-
-function readState(root: string, slot: number): SlotState | null {
-  const file = path.join(root, "slot.json");
-  if (!existsSync(file)) return null;
-  try {
-    return stateSchema.parse(JSON.parse(readFileSync(file, "utf8")));
-  } catch {
-    throw new SlotsError(
-      `slot ${slot}: ${file} is unreadable, so slots cannot tell which folders are worktrees. Fix or delete it`,
-    );
-  }
-}
-
-function worktreeOf(state: SlotState | null, repo: string): string | undefined {
-  const entry = state?.repos[repo];
-  return entry && "worktree" in entry ? entry.worktree : undefined;
-}
-
-function paths(config: Config, slot: number, state: SlotState | null) {
-  const root = path.join(config.slotsDir, config.name, String(slot));
-  const project = `${config.name}-slot${slot}`;
-  return {
-    root,
-    composeFile: path.join(root, "compose.json"),
-    stateFile: path.join(root, "slot.json"),
-    project,
-    repoDirs: Object.fromEntries(
-      config.repos.map((repo) => [
-        repo.name,
-        worktreeOf(state, repo.name) ?? path.join(root, repo.name),
-      ]),
-    ),
-  };
-}
-
-const BAKE_ENTITLEMENTS_OFF = { ...process.env, BUILDX_BAKE_ENTITLEMENTS_FS: "0" };
-
-const templateContext = (
-  config: Config,
-  slot: number,
-  repoDirs: Record<string, string>,
-): TemplateContext => ({ slot, portStep: config.portStep, dirs: repoDirs });
-
-function assertSlot(config: Config, slot: number): void {
-  if (!Number.isInteger(slot) || slot < 1 || slot > config.maxSlots) {
-    throw new SlotsError(`slot must be a whole number between 1 and ${config.maxSlots}`);
-  }
-}
+export { SlotsError } from "./errors.ts";
+export { assertPortsFree } from "./ports.ts";
+export type { CommandContext } from "./state.ts";
 
 async function assertBranchName(branch: string): Promise<void> {
   const valid =
@@ -112,104 +59,6 @@ async function assertBranchName(branch: string): Promise<void> {
       () => false,
     ));
   if (!valid) throw new SlotsError(`'${branch}' is not a valid branch name`);
-}
-
-function compose(project: string, composeFile: string, args: string[]): [string, string[]] {
-  return ["docker", ["compose", "-p", project, "-f", composeFile, ...args]];
-}
-
-async function mainComposeModel(config: Config): Promise<ComposeModel> {
-  const out = await capture(
-    "docker",
-    ["compose", "-f", config.composeFile, "config", "--format", "json"],
-    { cwd: path.dirname(config.composeFile) },
-  );
-  return JSON.parse(out) as ComposeModel;
-}
-
-// The model holds interpolated environment values, so the file must stay private to the
-// user. It is renamed into place so a crash never leaves a half-written file. Windows
-// ignores the mode; there the folder permissions of the user profile apply.
-async function writePrivateFile(file: string, content: string): Promise<void> {
-  const temporary = `${file}.${process.pid}.tmp`;
-  await writeFile(temporary, content, { mode: 0o600 });
-  await rename(temporary, file);
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM: the process exists but belongs to someone else
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-function lockOwner(file: string): number | null {
-  try {
-    const pid = Number(readFileSync(file, "utf8").trim());
-    return Number.isInteger(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Runs `command` while holding `<slotsDir>/<name>/<slot>.lock`, which holds the pid of the
- * running command. The file lives next to the slot folder so `down` can delete the folder.
- * A lock whose process is gone (or whose content is unreadable) is replaced.
- * ponytail: two commands that find the same stale lock at the same moment can both take it,
- * and a pid reused by an unrelated process keeps a stale lock alive; the fix for both is OS
- * file locking, which Node does not have.
- */
-async function withSlotLock<T>(
-  config: Config,
-  slot: number,
-  command: () => Promise<T>,
-): Promise<T> {
-  const base = path.join(config.slotsDir, config.name);
-  const file = path.join(base, `${slot}.lock`);
-  const temp = `${file}.${process.pid}.tmp`;
-  await mkdir(base, { recursive: true });
-  for (;;) {
-    try {
-      // link() is atomic: the lock is never visible while still empty, so a concurrent
-      // command cannot mistake a just-created file for a stale one
-      await writeFile(temp, String(process.pid));
-      try {
-        await link(temp, file);
-      } finally {
-        await rm(temp, { force: true });
-      }
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const owner = lockOwner(file);
-      if (owner !== null && isProcessAlive(owner)) {
-        throw new SlotsError(
-          `slot ${slot} is busy: another slots command (pid ${owner}) is running on it`,
-        );
-      }
-      await rm(file, { force: true });
-    }
-  }
-  try {
-    return await command();
-  } finally {
-    // only the owner removes the lock: a displaced process must not delete someone else's
-    if (lockOwner(file) === process.pid) await rm(file, { force: true });
-  }
-}
-
-// The slot number is checked here because the lock file name is built from it.
-function locked<Rest extends unknown[]>(
-  command: (context: CommandContext, slot: number, ...rest: Rest) => Promise<void>,
-): (context: CommandContext, slot: number, ...rest: Rest) => Promise<void> {
-  return async (context, slot, ...rest) => {
-    assertSlot(context.config, slot);
-    await withSlotLock(context.config, slot, () => command(context, slot, ...rest));
-  };
 }
 
 export interface UpOptions {
@@ -660,22 +509,6 @@ export function servicesWithHealthcheck(model: ComposeModel): string[] {
   });
 }
 
-// Listening on the port is the same bind Docker will attempt, so it fails for the same reasons.
-function bindError(protocol: string, port: number, host: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    const onError = (error: NodeJS.ErrnoException) => resolve(error.code ?? error.message);
-    if (protocol === "udp") {
-      const socket = createSocket(host.includes(":") ? "udp6" : "udp4");
-      socket.once("error", onError);
-      socket.bind(port, host, () => socket.close(() => resolve(null)));
-      return;
-    }
-    const server = createServer();
-    server.once("error", onError);
-    server.listen(port, host, () => server.close(() => resolve(null)));
-  });
-}
-
 /**
  * The named services plus everything they depend on, or null (all services) when none are named.
  * Throws before any change when a name is not a service of `model`.
@@ -698,62 +531,6 @@ export function servicesToStart(model: ComposeModel, names: string[]): Set<strin
     }
   }
   return result;
-}
-
-/** Throws when a published host port of `model` cannot be bound, naming each service. */
-export async function assertPortsFree(
-  model: ComposeModel,
-  only: Set<string> | null = null,
-): Promise<void> {
-  const probes: { name: string; protocol: string; host: string; number: number }[] = [];
-  for (const [name, service] of Object.entries(model.services)) {
-    if (only && !only.has(name)) continue;
-    for (const port of servicePorts(service)) {
-      if (!port.published) continue;
-      const protocol = typeof port.protocol === "string" ? port.protocol : "tcp";
-      if (protocol !== "tcp" && protocol !== "udp") continue;
-      const host =
-        typeof port.host_ip === "string" && port.host_ip !== "" ? port.host_ip : "0.0.0.0";
-      probes.push({ name, protocol, host, number: Number(port.published) });
-    }
-  }
-  const problems = (
-    await Promise.all(
-      probes.map(async ({ name, protocol, host, number }) => {
-        // a wildcard publish binds both families; probing only 0.0.0.0 misses IPv6-only
-        // listeners, and a machine without IPv6 answers EADDRNOTAVAIL which is not a conflict
-        for (const probe of host === "0.0.0.0" || host === "::" ? [host, "::"] : [host]) {
-          const error = await bindError(protocol, number, probe);
-          if (error && error !== "EADDRNOTAVAIL") {
-            return `${name}: ${host}:${number}/${protocol} (${error})`;
-          }
-        }
-        return null;
-      }),
-    )
-  ).filter((problem): problem is string => problem !== null);
-  if (problems.length > 0) {
-    throw new SlotsError(
-      `host ports are not available (EADDRINUSE: another program uses it; EACCES: reserved by the system):\n  ${problems.join("\n  ")}\nStop that program, or change portStep in slots.yaml`,
-    );
-  }
-}
-
-function servicePorts(service: ComposeModel["services"][string]): Record<string, unknown>[] {
-  return Array.isArray(service.ports) ? (service.ports as Record<string, unknown>[]) : [];
-}
-
-function describePorts(model: ComposeModel, only: Set<string> | null = null): string[] {
-  const lines: string[] = [];
-  for (const [name, service] of Object.entries(model.services)) {
-    if (only && !only.has(name)) continue;
-    for (const port of servicePorts(service)) {
-      if (port.published) {
-        lines.push(`${name}: http://localhost:${String(port.published)} -> ${String(port.target)}`);
-      }
-    }
-  }
-  return lines;
 }
 
 // what could be lost in a repo path that is not a clone: a file, or a folder with content
@@ -956,16 +733,6 @@ function assertSlotLinksSafe(
       slotPath: slotPaths.repoDirs[repo.name] as string,
     })),
   );
-}
-
-// null when `up` never wrote the compose file
-function readSlotModel(composeFile: string, slot: number): ComposeModel | null {
-  if (!existsSync(composeFile)) return null;
-  try {
-    return JSON.parse(readFileSync(composeFile, "utf8")) as ComposeModel;
-  } catch {
-    throw new SlotsError(`slot ${slot}: compose.json is unreadable, run 'slots up' again`);
-  }
 }
 
 function neverBroughtUp(slot: number): SlotsError {
@@ -1263,19 +1030,6 @@ export function locateSlot(options: {
     );
   }
   return { config: loadConfig(found.config), slot: found.slot };
-}
-
-async function serviceStates(project: string): Promise<Map<string, string>> {
-  const out = (
-    await capture("docker", ["compose", "-p", project, "ps", "--all", "--format", "json"])
-  ).trim();
-  // compose prints one JSON array or, in newer versions, one object per line
-  const lines = out.startsWith("[") ? [out] : out.split("\n").filter(Boolean);
-  const rows = lines.flatMap((line) => JSON.parse(line) as unknown) as {
-    Service: string;
-    State: string;
-  }[];
-  return new Map(rows.map((row) => [row.Service, row.State]));
 }
 
 /** Prints how to use slot `slot`: folders, services with addresses, logs and repo commands. */
