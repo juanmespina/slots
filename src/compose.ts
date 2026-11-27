@@ -182,12 +182,18 @@ function readOnlyGitMounts(bind: Json, repos: SlotRepo[]): Json[] {
 
 function mapVolumes(service: Json, repos: SlotRepo[]): void {
   if (!Array.isArray(service.volumes)) return;
+  const targets = new Set(
+    service.volumes.map((volume) => asObject(volume)?.target).filter((t) => typeof t === "string"),
+  );
   const extra: Json[] = [];
   for (const volume of service.volumes) {
     const object = asObject(volume);
     if (object?.type === "bind" && typeof object.source === "string") {
       object.source = mapPath(object.source, repos);
-      extra.push(...readOnlyGitMounts(object, repos));
+      // skip an overlay the service already declares at the same container path
+      for (const mount of readOnlyGitMounts(object, repos)) {
+        if (!targets.has(mount.target as string)) extra.push(mount);
+      }
     }
   }
   service.volumes.push(...extra);
@@ -214,7 +220,18 @@ function addRepoEnvironment(service: Json, repos: SlotRepo[]): void {
   const used = new Set(paths.flatMap((p) => (p === null ? [] : [findRepo(p, repos)?.repo])));
   for (const repo of used) {
     if (!repo?.environment || Object.keys(repo.environment).length === 0) continue;
-    service.environment = { ...asObject(service.environment), ...repo.environment };
+    // environment may be a mapping or a list of KEY=value entries; keep the existing form
+    if (Array.isArray(service.environment)) {
+      const keys = new Set(Object.keys(repo.environment));
+      service.environment = [
+        ...(service.environment as unknown[]).filter(
+          (entry) => !keys.has(String(entry).split("=")[0] ?? ""),
+        ),
+        ...Object.entries(repo.environment).map(([key, value]) => `${key}=${value}`),
+      ];
+    } else {
+      service.environment = { ...asObject(service.environment), ...repo.environment };
+    }
   }
 }
 
@@ -233,6 +250,8 @@ export function publishedPorts(model: ComposeModel): PublishedPort[] {
       const port = asObject(entry);
       const published = port?.published;
       if (published === undefined || published === null || published === "") continue;
+      // '0' asks Docker for an ephemeral host port: nothing to shift or collide on
+      if (String(published) === "0") continue;
       if (!/^\d+$/.test(String(published))) {
         throw new ComposeError(
           `service '${service}': unsupported published port '${String(published)}' (port ranges are not supported)`,
@@ -296,12 +315,9 @@ function stripSharedNames(
   for (const [key, definition] of Object.entries(section)) {
     if (!definition) continue;
     if (definition.external) {
-      if (kind === "volume") {
-        throw new ComposeError(
-          `external volume '${key}' would be shared between slots and the main stack`,
-        );
-      }
-      continue;
+      throw new ComposeError(
+        `external ${kind} '${key}' would be shared between slots and the main stack`,
+      );
     }
     delete definition.name;
   }
@@ -411,10 +427,15 @@ export function clonePaths(
   }
 
   return candidates.flatMap((candidate) => {
-    const repo = repos.find(
-      (entry) => (relativeInside(entry.slotPath, candidate)?.length ?? 0) > 0,
-    );
-    return repo ? [{ root: repo.slotPath, path: candidate }] : [];
+    // deepest slotPath wins: a nested repo path must claim its own candidates
+    let best: (typeof repos)[number] | undefined;
+    for (const repo of repos) {
+      const depth = relativeInside(repo.slotPath, candidate)?.length ?? 0;
+      if (depth > 0 && (best === undefined || repo.slotPath.length > best.slotPath.length)) {
+        best = repo;
+      }
+    }
+    return best ? [{ root: best.slotPath, path: candidate }] : [];
   });
 }
 
@@ -457,7 +478,7 @@ export function findSharedResources(
     if (only && !only.has(name)) continue;
     for (const key of ["network_mode", "pid", "ipc"]) {
       if (service[key] === "host") {
-        errors.push(`service '${name}': ${key}: host is not isolated (ports cannot be shifted)`);
+        errors.push(`service '${name}': ${key}: host is not isolated between slots`);
       }
     }
     for (const volume of Array.isArray(service.volumes) ? service.volumes : []) {

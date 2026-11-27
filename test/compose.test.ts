@@ -191,11 +191,10 @@ describe("toSlotCompose", () => {
     expect(() => toSlotCompose(model, options())).toThrow(/external volume 'shared'/);
   });
 
-  it("keeps external networks untouched", () => {
+  it("fails on external networks because they would be shared", () => {
     const model = structuredClone(fixture);
     model.networks = { corp: { name: "corp", external: true } };
-    const result = toSlotCompose(model, options());
-    expect(result.networks?.corp).toEqual({ name: "corp", external: true });
+    expect(() => toSlotCompose(model, options())).toThrow(/external network 'corp'/);
   });
 
   it("points build context, bind sources and watch paths at the slot copy", () => {
@@ -536,7 +535,7 @@ describe("findSharedResources", () => {
     ["ipc", withService({ ipc: "host" })],
   ])("rejects %s: host", (key, model) => {
     expect(findSharedResources(model, sources).errors).toEqual([
-      `service 'app': ${key}: host is not isolated (ports cannot be shifted)`,
+      `service 'app': ${key}: host is not isolated between slots`,
     ]);
   });
 
