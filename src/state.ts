@@ -56,6 +56,14 @@ export function paths(config: Config, slot: number, state: SlotState | null) {
   };
 }
 
+// `paths` builds one entry per slots.yaml repo; a missing name here means the caller
+// looked up a repo the config does not have, which is a bug rather than user error.
+export function repoDir(repoDirs: Record<string, string>, name: string): string {
+  const dir = repoDirs[name];
+  if (dir === undefined) throw new SlotsError(`repo '${name}' is not in slots.yaml`);
+  return dir;
+}
+
 export const templateContext = (
   config: Config,
   slot: number,

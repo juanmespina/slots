@@ -38,6 +38,7 @@ import { assertPortsFree, describePorts, servicePorts } from "./ports.ts";
 import { assertNoSymlinks } from "./safefs.ts";
 import {
   assertSlot,
+  repoDir,
   paths,
   readState,
   templateContext,
@@ -155,9 +156,9 @@ function warnShiftedPorts(
   for (const repo of config.repos) {
     const skip = new Set(Object.keys(repo.env.set));
     for (const file of repo.env.copy) {
-      const target = path.join(repoDirs[repo.name] as string, file);
+      const target = path.join(repoDir(repoDirs, repo.name), file);
       if (!existsSync(target)) continue;
-      assertNoSymlinks(repoDirs[repo.name] as string, target);
+      assertNoSymlinks(repoDir(repoDirs, repo.name), target);
       for (const { key, port } of findPortReferences(readFileSync(target, "utf8"), ports, skip)) {
         console.warn(
           `[${repo.name}] ${file}: ${key} contains port ${port}, which slot ${slot} publishes as ${port + slot * config.portStep}; use {port:${port}} in env.set`,
@@ -183,6 +184,8 @@ async function upUnlocked(
       `'up' needs --branch <name> to clone: ${cloned.map((repo) => repo.name).join(", ")}`,
     );
   }
+  // defined when a repo needs a clone, which is the only place it is read
+  const cloneBranch = branch as string;
   if (branch !== undefined) await assertBranchName(branch);
   await ensurePrerequisites();
   const services = options.services ?? [];
@@ -249,7 +252,7 @@ async function upUnlocked(
 
   const environments = new Map<string, Record<string, string>>();
   for (const repo of config.repos) {
-    const dir = slotPaths.repoDirs[repo.name] as string;
+    const dir = repoDir(slotPaths.repoDirs, repo.name);
     if (worktrees.has(repo.name)) {
       // a worktree is the user's own folder: copy what is missing, never overwrite
       const missing = repo.env.copy.filter((file) => !existsSync(path.join(dir, file)));
@@ -271,7 +274,7 @@ async function upUnlocked(
     }
     if (!existsSync(path.join(dir, ".git"))) {
       console.log(`[${repo.name}] cloning ${repo.path}`);
-      await cloneRepo(repo.path, dir, [branch as string, repo.branchFrom]);
+      await cloneRepo(repo.path, dir, [cloneBranch, repo.branchFrom]);
     }
     await copyEnvFiles(repo.path, dir, repo.env.copy);
     await setEnvValues(dir, repo.env.set, templates, repo.env.copy);
@@ -281,7 +284,7 @@ async function upUnlocked(
 
   const slotRepos = config.repos.map((repo) => {
     const environment = environments.get(repo.name);
-    const slotPath = slotPaths.repoDirs[repo.name] as string;
+    const slotPath = repoDir(slotPaths.repoDirs, repo.name);
     return {
       name: repo.name,
       sourcePath: repo.path,
@@ -316,8 +319,8 @@ async function upUnlocked(
   await assertPortsFree(slotModel, notRunning);
 
   for (const repo of cloned) {
-    const dir = slotPaths.repoDirs[repo.name] as string;
-    const result = await checkoutBranch(dir, repo.path, branch as string, repo.branchFrom);
+    const dir = repoDir(slotPaths.repoDirs, repo.name);
+    const result = await checkoutBranch(dir, repo.path, cloneBranch, repo.branchFrom);
     console.log(`[${repo.name}] branch ${branch} (${result})`);
   }
 
@@ -730,7 +733,7 @@ function assertSlotLinksSafe(
     config.repos.map((repo) => ({
       name: repo.name,
       sourcePath: repo.path,
-      slotPath: slotPaths.repoDirs[repo.name] as string,
+      slotPath: repoDir(slotPaths.repoDirs, repo.name),
     })),
   );
 }
@@ -885,7 +888,7 @@ export async function push(context: CommandContext, slot: number): Promise<void>
     throw new SlotsError(`slot ${slot} does not exist; run 'slots up ${slot}' first`);
   }
   for (const repo of config.repos) {
-    const dir = slotPaths.repoDirs[repo.name] as string;
+    const dir = repoDir(slotPaths.repoDirs, repo.name);
     if (!existsSync(dir)) {
       console.warn(`[${repo.name}] ${dir} does not exist; skipping`);
       continue;
