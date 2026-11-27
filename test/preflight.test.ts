@@ -14,6 +14,7 @@ vi.mock("../src/process.ts", async (importOriginal) => {
 const { checkPrerequisites, doctor, ensurePrerequisites } = await import("../src/preflight.ts");
 
 const okDocker = async (command: string, args: string[]) => {
+  if (command === "git") return "git version 2.47.0\n";
   if (args[0] === "version") return "29.8.2\n";
   return "2.39.2\n";
 };
@@ -33,6 +34,7 @@ describe("checkPrerequisites", () => {
       expect.stringContaining("node"),
       "docker 29.8.2",
       "docker compose 2.39.2",
+      "git version 2.47.0",
     ]);
   });
 
@@ -75,6 +77,26 @@ describe("checkPrerequisites", () => {
     expect(checks.at(2)?.detail).toContain("v2 or later");
   });
 
+  it("accepts a v-prefixed compose version", async () => {
+    behavior.mockImplementation(async (command, args) =>
+      command === "git" ? "git version 2.47.0\n" : args[0] === "version" ? "29.8.2\n" : "v2.39.2\n",
+    );
+    const checks = await checkPrerequisites();
+    expect(checks.at(2)?.ok).toBe(true);
+    expect(checks.at(2)?.detail).toContain("2.39.2");
+  });
+
+  it("reports a missing git binary separately", async () => {
+    behavior.mockImplementation(async (command, args) => {
+      if (command === "git") throw new ProcessError("git", null, "spawn git ENOENT");
+      return okDocker(command, args);
+    });
+    const checks = await checkPrerequisites();
+    expect(checks.at(3)?.ok).toBe(false);
+    expect(checks.at(3)?.detail).toContain("git");
+    expect(checks.at(1)?.ok).toBe(true);
+  });
+
   it("reports a missing compose plugin", async () => {
     behavior.mockImplementation(async (command, args) => {
       if (args[0] === "version") return "29.8.2\n";
@@ -103,7 +125,7 @@ describe("doctor", () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     behavior.mockImplementation(okDocker);
     await expect(doctor()).resolves.toBe(true);
-    expect(log).toHaveBeenCalledTimes(3);
+    expect(log).toHaveBeenCalledTimes(4);
 
     behavior.mockImplementation(failing("connection refused"));
     await expect(doctor()).resolves.toBe(false);

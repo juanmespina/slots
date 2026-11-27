@@ -39,7 +39,10 @@ async function composeStatus(): Promise<PrerequisiteStatus> {
   try {
     const version = (
       await capture("docker", ["compose", "version", "--short"], { timeout: PROBE_TIMEOUT })
-    ).trim();
+    )
+      .trim()
+      // some builds print a leading v ('v2.29.1')
+      .replace(/^v/i, "");
     const major = Number.parseInt(version, 10);
     return {
       ok: Number.isFinite(major) && major >= 2,
@@ -50,8 +53,20 @@ async function composeStatus(): Promise<PrerequisiteStatus> {
   }
 }
 
+async function gitStatus(): Promise<PrerequisiteStatus> {
+  try {
+    const version = (await capture("git", ["--version"], { timeout: PROBE_TIMEOUT })).trim();
+    return { ok: true, detail: version };
+  } catch {
+    return { ok: false, detail: "git is not on PATH — install Git" };
+  }
+}
+
 export async function checkPrerequisites(): Promise<PrerequisiteStatus[]> {
-  return Promise.all([dockerStatus(), composeStatus()]).then((checks) => [nodeStatus(), ...checks]);
+  return Promise.all([dockerStatus(), composeStatus(), gitStatus()]).then((checks) => [
+    nodeStatus(),
+    ...checks,
+  ]);
 }
 
 /** Fails fast with a readable message when a prerequisite is missing. */
