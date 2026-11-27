@@ -705,7 +705,7 @@ export async function assertPortsFree(
   model: ComposeModel,
   only: Set<string> | null = null,
 ): Promise<void> {
-  const problems: string[] = [];
+  const probes: { name: string; protocol: string; host: string; number: number }[] = [];
   for (const [name, service] of Object.entries(model.services)) {
     if (only && !only.has(name)) continue;
     for (const port of servicePorts(service)) {
@@ -714,19 +714,24 @@ export async function assertPortsFree(
       if (protocol !== "tcp" && protocol !== "udp") continue;
       const host =
         typeof port.host_ip === "string" && port.host_ip !== "" ? port.host_ip : "0.0.0.0";
-      const number = Number(port.published);
-      // a wildcard publish binds both families; probing only 0.0.0.0 misses IPv6-only
-      // listeners, and a machine without IPv6 answers EADDRNOTAVAIL which is not a conflict
-      const probes = host === "0.0.0.0" || host === "::" ? [host, "::"] : [host];
-      for (const probe of new Set(probes)) {
-        const error = await bindError(protocol, number, probe);
-        if (error && error !== "EADDRNOTAVAIL") {
-          problems.push(`${name}: ${host}:${number}/${protocol} (${error})`);
-          break;
-        }
-      }
+      probes.push({ name, protocol, host, number: Number(port.published) });
     }
   }
+  const problems = (
+    await Promise.all(
+      probes.map(async ({ name, protocol, host, number }) => {
+        // a wildcard publish binds both families; probing only 0.0.0.0 misses IPv6-only
+        // listeners, and a machine without IPv6 answers EADDRNOTAVAIL which is not a conflict
+        for (const probe of host === "0.0.0.0" || host === "::" ? [host, "::"] : [host]) {
+          const error = await bindError(protocol, number, probe);
+          if (error && error !== "EADDRNOTAVAIL") {
+            return `${name}: ${host}:${number}/${protocol} (${error})`;
+          }
+        }
+        return null;
+      }),
+    )
+  ).filter((problem): problem is string => problem !== null);
   if (problems.length > 0) {
     throw new SlotsError(
       `host ports are not available (EADDRINUSE: another program uses it; EACCES: reserved by the system):\n  ${problems.join("\n  ")}\nStop that program, or change portStep in slots.yaml`,
@@ -1158,12 +1163,14 @@ export async function ls(context: CommandContext): Promise<void> {
     const slotPaths = paths(config, slot, state);
     const missing = existsSync(slotPaths.composeFile) ? "not running" : "not brought up";
     console.log(`slot ${slot}  ${status.get(slotPaths.project) ?? missing}`);
-    for (const [name, dir] of Object.entries(slotPaths.repoDirs)) {
-      console.log(
+    for (const line of await Promise.all(
+      Object.entries(slotPaths.repoDirs).map(async ([name, dir]) =>
         worktreeOf(state, name)
           ? `  ${name}: ${await worktreeLabel(dir)}`
           : `  ${name}: ${await branchLabel(dir)}  ${dir}`,
-      );
+      ),
+    )) {
+      console.log(line);
     }
     if (existsSync(slotPaths.composeFile)) {
       try {
