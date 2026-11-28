@@ -3,6 +3,8 @@
 **Date:** 2026-11-27  
 **Branch:** `fix/trial-issues-2` (5 commits ahead of `origin/fix/trial-issues-2`)
 
+**Status:** all findings addressed on `fix/trial-issues-2` (`0b64767`..`31e18db`), verified by 281 unit tests and 31 e2e tests on Windows with Docker. Two items keep a note instead of a fix: T6 (e2e `it()` coupling — works today, refactor only if it flakes) and T7 (coverage added where fixes touched, not wholesale).
+
 ## Executive Summary
 
 Static checks pass cleanly (`oxlint --deny-warnings`: 0 warnings, 0 errors; `oxfmt --check`: all 40 files formatted; `tsc --noEmit`: 0 errors). The core design is clean and well-documented in [decision-log.md](decision-log.md), with strong pure-function separation in [src/compose.ts](../src/compose.ts) and [src/env.ts](../src/env.ts).
@@ -24,7 +26,7 @@ The **5 High-severity findings** are:
 
 ## 1. Architecture
 
-### [High] A1. Partial-failure state mutation order in `upUnlocked`
+### [High] A1. Partial-failure state mutation order in `upUnlocked` _(fixed)_
 
 - **Location:** [src/commands.ts](../src/commands.ts#L354-L378) | **Confidence:** High
 - **Problem:**
@@ -32,7 +34,7 @@ The **5 High-severity findings** are:
   2. `slot.json` is written at line 378 _before_ `copyEnvFiles`, `toSlotCompose`, `assertPortsFree`, and `checkoutBranch`. If any of those fail on an existing slot (for example, an occupied port), `slot.json` records the new branch even though the clone never switched.
 - **Fix:** Validate all switching repos before calling `removeClone` on any of them; run compose/port validation before destructive edits where possible; write `slot.json` after clones and branch checkouts succeed.
 
-### [Medium] A2. God module in `src/commands.ts` (1,232 lines)
+### [Medium] A2. God module in `src/commands.ts` (1,232 lines) _(fixed)_
 
 - **Location:** [src/commands.ts](../src/commands.ts#L1-L1232) | **Confidence:** High
 - **Problem:** Holds over half of `src/` and mixes 8 distinct concerns: `slot.json` persistence, PID lockfiles, TCP/UDP port probing, Docker Compose CLI wrappers, `watch` process-tree management, folder-to-slot lookup, worktree validation, and all 8 CLI commands. `upUnlocked` alone is 175 lines ([src/commands.ts](../src/commands.ts#L313-L487)).
@@ -46,7 +48,7 @@ The **5 High-severity findings** are:
 
 **Recommendation:** Split into `lock.ts`, `state.ts`, `docker.ts`, and `ports.ts`, keeping `commands.ts` as thin command orchestration.
 
-### [Low] A3. `toSlotCompose` vs `findSharedResources` external-network mismatch
+### [Low] A3. `toSlotCompose` vs `findSharedResources` external-network mismatch _(fixed)_
 
 - **Location:** [src/compose.ts](../src/compose.ts#L283-L300), [src/compose.ts](../src/compose.ts#L466-L477) | **Confidence:** High
 - **Problem:** `findSharedResources` rejects both external volumes and external networks, while `stripSharedNames` inside `toSlotCompose` throws for external volumes (lines 291–295) but silently skips external networks (line 296).
@@ -58,19 +60,19 @@ The **5 High-severity findings** are:
 
 _(Note: Accepted limits documented in [decision-log.md](decision-log.md#L3-L5) and [README.md](../README.md#L10-L16) — "mistakes, not malice", trusted `slots.yaml`, and the symlink check-to-use window while containers run — are not re-flagged below.)_
 
-### [Medium] S1. `shellQuote` on Windows (`cmd.exe`) is unsafe for trailing `\`, `%VAR%`, and newlines
+### [Medium] S1. `shellQuote` on Windows (`cmd.exe`) is unsafe for trailing `\`, `%VAR%`, and newlines _(fixed)_
 
 - **Location:** [src/process.ts](../src/process.ts#L105-L108) | **Confidence:** High
 - **Problem:** Double-quoting alone in `cmd.exe` does not stop `%VAR%` environment variable expansion, `\r`/`\n` command splitting, or a trailing backslash (`"C:\dir\"`) escaping the closing quote in Windows argument parsing. `{dir:repo}` can come from `--worktree <repo>=<path>`.
 - **Fix:** Reject `\r`/`\n` in `shellQuote`, strip or double trailing backslashes before the closing quote, and document `%` in paths as unsupported under `cmd.exe`.
 
-### [Medium] S2. `.git` read-only mount check is case-sensitive on Windows
+### [Medium] S2. `.git` read-only mount check is case-sensitive on Windows _(fixed)_
 
 - **Location:** [src/compose.ts](../src/compose.ts#L153-L157) | **Confidence:** High
 - **Problem:** `relativeInside` preserves original path casing, so `inside?.[0] === ".git"` misses `C:\repo\.GIT` or `C:\repo\.Git\hooks` on Windows, leaving the mount writable instead of read-only.
 - **Fix:** Compare case-insensitively when `flavorOf(repo.slotPath) === path.win32`.
 
-### [Medium] S3. `stopWatch` does not validate PID is positive + stale `watch.pid` on `Ctrl+C`
+### [Medium] S3. `stopWatch` does not validate PID is positive + stale `watch.pid` on `Ctrl+C` _(fixed)_
 
 - **Location:** [src/commands.ts](../src/commands.ts#L928-L965) | **Confidence:** High
 - **Problem:**
@@ -78,7 +80,7 @@ _(Note: Accepted limits documented in [decision-log.md](decision-log.md#L3-L5) a
   2. `watch` has no `SIGINT` handler, so pressing `Ctrl+C` exits before `finally` removes `watch.pid`. A later `slots down` can force-kill an unrelated process if the operating system reused that process ID.
 - **Fix:** Require `Number.isInteger(pid) && pid > 0 && pid !== process.pid`, and add a `SIGINT`/`SIGTERM` handler in `watch` that removes `watch.pid` and forwards termination to the child.
 
-### [Medium] S4. `withSlotLock` race on newly created empty lock file + unconditional unlink
+### [Medium] S4. `withSlotLock` race on newly created empty lock file + unconditional unlink _(fixed)_
 
 - **Location:** [src/commands.ts](../src/commands.ts#L173-L193) | **Confidence:** High
 - **Problem:**
@@ -86,19 +88,19 @@ _(Note: Accepted limits documented in [decision-log.md](decision-log.md#L3-L5) a
   2. `finally` (line 192) deletes `file` without checking `lockOwner(file) === process.pid`, so a displaced process can delete the active owner's lock.
 - **Fix:** Write the PID to a temp file and `link` it to `<slot>.lock` atomically (so the file is never empty when visible), and only remove the lock in `finally` if `lockOwner(file) === process.pid`.
 
-### [Medium] S5. `setEnvFile` resets `.env` file permissions to default umask on Linux/macOS
+### [Medium] S5. `setEnvFile` resets `.env` file permissions to default umask on Linux/macOS _(fixed)_
 
 - **Location:** [src/env.ts](../src/env.ts#L169-L172) | **Confidence:** High
 - **Problem:** `writeFile(temporary, content, { flag: "wx" })` sets no `mode`. With a typical `0022` umask, a `0600` `.env` file containing secrets becomes `0644` (readable by other local users) after `rename`.
 - **Fix:** Pass `mode: 0o600` (or preserve the existing file's mode when stricter).
 
-### [Low] S6. `warnShiftedPorts` reads env files without calling `assertNoSymlinks`
+### [Low] S6. `warnShiftedPorts` reads env files without calling `assertNoSymlinks` _(fixed)_
 
 - **Location:** [src/commands.ts](../src/commands.ts#L299-L302) | **Confidence:** High
 - **Problem:** Calls `readFileSync` directly, relying on the caller having run `copyEnvFiles` first instead of enforcing the symlink check itself.
 - **Fix:** Call `assertNoSymlinks(repoDirs[repo.name], target)` before reading.
 
-### [Low] S7. `relativeInside` fails when `parent` is POSIX root `/`
+### [Low] S7. `relativeInside` fails when `parent` is POSIX root `/` _(fixed)_
 
 - **Location:** [src/compose.ts](../src/compose.ts#L56-L72), [src/compose.ts](../src/compose.ts#L163) | **Confidence:** High
 - **Problem:** `parentKey + flavor.sep` becomes `"//"`, so `relativeInside("/", "/home/user/repo")` returns `null` and skips the read-only `.git` overlay if a service bind-mounts `/`.
@@ -108,43 +110,43 @@ _(Note: Accepted limits documented in [decision-log.md](decision-log.md#L3-L5) a
 
 ## 3. Correctness & Edge Cases
 
-### [High] C1. `cloneRepo` uses an English-only regex to ignore missing remote refs
+### [High] C1. `cloneRepo` uses an English-only regex to ignore missing remote refs _(fixed)_
 
 - **Location:** [src/repos.ts](../src/repos.ts#L88-L98) | **Confidence:** High
 - **Problem:** `!/couldn't find remote ref/.test(error.message)` breaks on any system with a non-English Git locale (`LANG`/`LC_ALL`), crashing `slots up` whenever cloning a new branch not yet on `origin`.
 - **Fix:** Check `await refExists(source, ref)` before calling `git fetch`, and set `LC_ALL: "C"` in `hostGit`.
 
-### [Medium] C2. `assertNoSymlinks` and `insideRepo` reject legitimate names starting with `..`
+### [Medium] C2. `assertNoSymlinks` and `insideRepo` reject legitimate names starting with `..` _(fixed)_
 
 - **Location:** [src/safefs.ts](../src/safefs.ts#L15), [src/env.ts](../src/env.ts#L50) | **Confidence:** High
 - **Problem:** Both check `relative.startsWith("..")` instead of `relative === ".." || relative.startsWith(\`..\${path.sep}\`)`, falsely rejecting files like `..env` inside a repo (`isInside` in [src/commands.ts](../src/commands.ts#L1102) already does this correctly).
 - **Fix:** Use `relative === ".." || relative.startsWith(\`..\${path.sep}\`)` in both functions.
 
-### [Medium] C3. `composeStatus` fails if `docker compose version --short` outputs a leading `v`
+### [Medium] C3. `composeStatus` fails if `docker compose version --short` outputs a leading `v` _(fixed)_
 
 - **Location:** [src/preflight.ts](../src/preflight.ts#L38-L47) | **Confidence:** High
 - **Problem:** `Number.parseInt("v2.29.1", 10)` returns `NaN`, rejecting valid Compose v2 builds that include a `v` prefix.
 - **Fix:** Strip leading `v` before parsing: `version.replace(/^v/i, "")`.
 
-### [Medium] C4. `seedVolumes` omits the `com.docker.compose.volume` label
+### [Medium] C4. `seedVolumes` omits the `com.docker.compose.volume` label _(fixed)_
 
 - **Location:** [src/commands.ts](../src/commands.ts#L530-L536) | **Confidence:** High
 - **Problem:** `docker volume create` only adds `com.docker.compose.project=${project}` and omits `com.docker.compose.volume=${name}`, which Docker Compose v2 expects on project-managed volumes.
 - **Fix:** Add `--label com.docker.compose.volume=${name}`.
 
-### [Medium] C5. `checkoutBranch` fails when reusing an existing clone with a new branch or commit in `source`
+### [Medium] C5. `checkoutBranch` fails when reusing an existing clone with a new branch or commit in `source` _(fixed)_
 
 - **Location:** [src/repos.ts](../src/repos.ts#L121-L141) | **Confidence:** High
 - **Problem:** `mainBranchHead(source, branch)` returns a commit hash from the main checkout that may not exist in an older clone's object database, causing `git checkout -b <branch> --no-track <sha>` to fail with `fatal: invalid reference`.
 - **Fix:** Check `git cat-file -e <sha>^{commit}` in `dir` and fetch from `source` if missing.
 
-### [Medium] C6. `down` skips dirty/unpushed checks for repos removed from `slots.yaml` and crashes on corrupt `.git`
+### [Medium] C6. `down` skips dirty/unpushed checks for repos removed from `slots.yaml` and crashes on corrupt `.git` _(fixed)_
 
 - **Location:** [src/commands.ts](../src/commands.ts#L733-L751), [src/commands.ts](../src/commands.ts#L851) | **Confidence:** High
 - **Problem:** `blockers` only inspects `config.repos`, so a clone for a repo later removed from `slots.yaml` is deleted without checking for uncommitted/unpushed work. Also, an empty or corrupt `.git` folder causes `isDirty` to throw an uncaught `ProcessError`.
 - **Fix:** Also scan subdirectories of the slot folder (or keys in `state.repos`), and verify `rev-parse --git-dir` before calling `isDirty`/`unpushedCommits`.
 
-### [Low] C7–C23. Additional Edge Cases
+### [Low] C7–C23. Additional Edge Cases _(fixed)_
 
 | #   | Location                                          | Confidence | Issue                                                                                                        | Suggested Fix                                                                        |
 | --- | ------------------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
@@ -170,25 +172,25 @@ _(Note: Accepted limits documented in [decision-log.md](decision-log.md#L3-L5) a
 
 ## 4. Code Quality & Tooling
 
-### [Medium] Q1. `pnpm build` does not clean `dist/` before compiling
+### [Medium] Q1. `pnpm build` does not clean `dist/` before compiling _(fixed)_
 
 - **Location:** [package.json](../package.json#L15), [tsconfig.build.json](../tsconfig.build.json#L3) | **Confidence:** High
 - **Problem:** Renamed or deleted files in `src/` leave stale `.js`/`.js.map` artifacts in `dist/` that get packaged into `pnpm pack`.
 - **Fix:** Remove `dist/` before running `tsc -p tsconfig.build.json`.
 
-### [Medium] Q2. `.gitignore` is missing `.claude/`, `*.tgz`, and `SHA256SUMS`
+### [Medium] Q2. `.gitignore` is missing `.claude/`, `*.tgz`, and `SHA256SUMS` _(fixed)_
 
 - **Location:** [.gitignore](../.gitignore#L1-L4) | **Confidence:** High
 - **Problem:** Local `.claude/` files and release tarballs/checksums generated locally are untracked and easy to commit by mistake.
 - **Fix:** Add `.claude/`, `*.tgz`, and `SHA256SUMS` to `.gitignore`.
 
-### [Medium] Q3. `.trash/` holds 7 full worktree copies with `node_modules` inside OneDrive
+### [Medium] Q3. `.trash/` holds 7 full worktree copies with `node_modules` inside OneDrive _(fixed)_
 
 - **Location:** `.trash/` | **Confidence:** High
 - **Problem:** Causes heavy disk usage and OneDrive sync contention (which [test/repos.test.ts](../test/repos.test.ts#L23) notes already slows git tests down).
 - **Fix:** Clear `.trash/` periodically.
 
-### [Low] Q4–Q12. Minor Code Quality & Config Cleanups
+### [Low] Q4–Q12. Minor Code Quality & Config Cleanups _(fixed)_
 
 - **Dead block & stale comment in `warnUnhealthy`** ([src/commands.ts](../src/commands.ts#L596-L624), Confidence: High): remove leftover bare `{ ... }` block and update comment.
 - **Misplaced comment & duplicated memory regex** ([src/config.ts](../src/config.ts#L28-L33), [src/config.ts](../src/config.ts#L50-L53), Confidence: High): extract shared `memoryLimit` Zod schema and fix comment.
@@ -204,7 +206,7 @@ _(Note: Accepted limits documented in [decision-log.md](decision-log.md#L3-L5) a
 
 ## 5. Tests, CI & Packaging
 
-### [High] T1. Unit tests (`pnpm test`) require a live Docker daemon and spin up real containers
+### [High] T1. Unit tests (`pnpm test`) require a live Docker daemon and spin up real containers _(fixed)_
 
 - **Location:** [test/commands.test.ts](../test/commands.test.ts#L65-L141), [test/commands.test.ts](../test/commands.test.ts#L286-L349), [test/cli.test.ts](../test/cli.test.ts#L50-L115) | **Confidence:** High
 - **Problem:** `commands.test.ts` runs real `busybox` containers and inspects hardcoded container name `unit-slot1-app-1`, and `cli.test.ts` triggers `ensurePrerequisites()` before argument validation. This breaks local pre-commit hooks ([.pre-commit-config.yaml](../.pre-commit-config.yaml#L19-L23)) whenever Docker Desktop is not running.
@@ -217,59 +219,59 @@ _(Note: Accepted limits documented in [decision-log.md](decision-log.md#L3-L5) a
 
 **Recommendation:** Move the real-container tests to `e2e.test.ts`, mock Docker calls in `commands.test.ts`, and run CLI argument validation before `ensurePrerequisites()`.
 
-### [High] T2. CI `check` job runs Docker-dependent `pnpm test` on `macos-latest` and `windows-latest`
+### [High] T2. CI `check` job runs Docker-dependent `pnpm test` on `macos-latest` and `windows-latest` _(fixed)_
 
 - **Location:** [.github/workflows/ci.yml](../.github/workflows/ci.yml#L16-L36) | **Confidence:** High
 - **Problem:** GitHub-hosted macOS and Windows runners do not run Linux Docker containers by default, so the 3-OS matrix fails until T1 is fixed.
 
-### [High] T3. Homebrew formula interpolates `#{version}` before `version` is defined
+### [High] T3. Homebrew formula interpolates `#{version}` before `version` is defined _(fixed)_
 
 - **Location:** [packaging/homebrew/slots.rb](../packaging/homebrew/slots.rb#L4-L5) | **Confidence:** High
 - **Problem:** Line 4 evaluates `#{version}` while `version` is still `nil`, generating `.../v/slots-.tgz`.
 - **Fix:** Inline `0.1.0` directly in `url` and remove the redundant `version` line.
 
-### [Medium] T4. `cli.test.ts` assertion does not prove repeated `--worktree` parsing
+### [Medium] T4. `cli.test.ts` assertion does not prove repeated `--worktree` parsing _(fixed)_
 
 - **Location:** [test/cli.test.ts](../test/cli.test.ts#L81-L86) | **Confidence:** High
 - **Problem:** `up 1 --worktree api=x --worktree api=y` fails on the first path (`folder not found`) before checking the second, so the test passes even if `multiple: true` is removed from `parseArgs`.
 - **Fix:** Use a real temporary checkout for the first path and assert `repo 'api' is given more than once`.
 
-### [Medium] T5. Hardcoded `"main"` project name in `e2e.test.ts` volume seeding test
+### [Medium] T5. Hardcoded `"main"` project name in `e2e.test.ts` volume seeding test _(fixed)_
 
 - **Location:** [test/e2e.test.ts](../test/e2e.test.ts#L555-L587) | **Confidence:** High
 - **Problem:** Uses `-p main` and runs `docker compose -p main ... down -v` in `afterEach`, which can collide with and wipe a developer's own `main` Compose project.
 - **Fix:** Use `${id}-main`.
 
-### [Medium] T6. Sequential state coupling across `it()` blocks in `e2e.test.ts`
+### [Medium] T6. Sequential state coupling across `it()` blocks in `e2e.test.ts` _(deferred — refactor only if it flakes)_
 
 - **Location:** [test/e2e.test.ts](../test/e2e.test.ts#L242-L510), [test/e2e.test.ts](../test/e2e.test.ts#L716-L788) | **Confidence:** High
 - **Problem:** Tests mutate shared slots across separate `it()` blocks, breaking `it.only` and causing cascading failures.
 - **Fix:** Group dependent steps or use `describe.sequential` with explicit suite setup.
 
-### [Medium] T7. Key test coverage gaps
+### [Medium] T7. Key test coverage gaps _(done where fixes touched)_
 
 - **Location:** `test/` vs `src/` | **Confidence:** High
 - **Untested paths:** `stopWatch` (`watch.pid` cleanup on Windows/POSIX), `watch` (`--no-up`, `BAKE_ENTITLEMENTS_OFF`, `created.length === 0`), `seedVolumes` error/warning branches, `hooks.onUp`, `hooks.onDown` with `--force`, `push` on cloned repos, `cli.ts` (`--help`, `doctor` exit codes, `context` dispatch), `build.additional_contexts`, IPv6 `::` port collisions and `[::1]:port` env warnings, `config.ts` bounds (`maxSlots`, `portStep`, invalid `services.<name>.memory`), `stream()` output/truncation/error paths, and `preflight.ts` Node `< 24` branch.
 
-### [Medium] T8. CI `check` job never runs `pnpm build`
+### [Medium] T8. CI `check` job never runs `pnpm build` _(fixed)_
 
 - **Location:** [.github/workflows/ci.yml](../.github/workflows/ci.yml#L33-L36), [.pre-commit-config.yaml](../.pre-commit-config.yaml#L1-L23) | **Confidence:** High
 - **Problem:** Only `tsc --noEmit` runs in `check`, not `tsc -p tsconfig.build.json`. Emit errors only show up during `e2e` or release.
 - **Fix:** Add `pnpm build` to the `check` job.
 
-### [Medium] T9. Release workflow never smoke-tests the packed tarball
+### [Medium] T9. Release workflow never smoke-tests the packed tarball _(fixed)_
 
 - **Location:** [.github/workflows/release.yml](../.github/workflows/release.yml#L30-L42) | **Confidence:** High
 - **Problem:** Publishes `slots-*.tgz` without verifying that extracting it, running `npm install --omit=dev --ignore-scripts`, and executing `dist/cli.js --help` works.
 - **Fix:** Add a tarball install + `--help` smoke test before `gh release create`.
 
-### [Medium] T10. Homebrew and Scoop install unpinned runtime dependencies
+### [Medium] T10. Homebrew and Scoop install unpinned runtime dependencies _(fixed)_
 
 - **Location:** [packaging/homebrew/slots.rb](../packaging/homebrew/slots.rb#L12), [packaging/scoop/slots.json](../packaging/scoop/slots.json#L12), [package.json](../package.json#L23-L26) | **Confidence:** High
 - **Problem:** `yaml` (`^2.9.1`) and `zod` (`^4.6.7`) resolve live from npm on every user install with no lockfile, making installs non-reproducible.
 - **Fix:** Pin exact versions in `package.json` (and consider bundling or shipping `npm-shrinkwrap.json`).
 
-### [Low] T11–T17. Minor Test, CI & Packaging Findings
+### [Low] T11–T17. Minor Test, CI & Packaging Findings _(fixed)_
 
 - **Unconditional Windows skip for file-symlink tests** ([test/env.test.ts](../test/env.test.ts#L173-L183), [test/safefs.test.ts](../test/safefs.test.ts#L41-L46), [test/e2e.test.ts](../test/e2e.test.ts#L737-L753), Confidence: High): probe for `EPERM` instead of skipping all Windows machines.
 - **`e2e.test.ts` `beforeAll` hides `pnpm build` errors (`stdio: "ignore"`) and `afterAll` crashes if `beforeAll` failed early** ([test/e2e.test.ts](../test/e2e.test.ts#L183-L240), Confidence: High).
@@ -283,19 +285,19 @@ _(Note: Accepted limits documented in [decision-log.md](decision-log.md#L3-L5) a
 
 ## 6. Performance
 
-### [Medium] P1. `cloneRepo` spawns one `git update-ref -d` process per remote ref
+### [Medium] P1. `cloneRepo` spawns one `git update-ref -d` process per remote ref _(fixed)_
 
 - **Location:** [src/repos.ts](../src/repos.ts#L81-L86) | **Confidence:** High
 - **Problem:** Loops sequentially over every ref in `refs/remotes/origin/*` and spawns a new `git` process for each. On Windows, a repo with 100–300 branches adds 3–20+ seconds per clone.
 - **Fix:** Replace the loop with `git remote remove origin` followed by `git remote add origin <url>` (2 calls total).
 
-### [Low] P2. `ensurePrerequisites` runs 2 Docker subprocesses before CLI/config validation
+### [Low] P2. `ensurePrerequisites` runs 2 Docker subprocesses before CLI/config validation _(fixed)_
 
 - **Location:** [src/cli.ts](../src/cli.ts#L79), [src/preflight.ts](../src/preflight.ts#L53-L55) | **Confidence:** High
 - **Problem:** Adds ~200–500 ms latency on Windows even when arguments are invalid or `slots.yaml` is missing.
 - **Fix:** Validate CLI args and load config first.
 
-### [Low] P3. Serial I/O across repos and slots in `ls`, `up`, and `assertPortsFree`
+### [Low] P3. Serial I/O across repos and slots in `ls`, `up`, and `assertPortsFree` _(fixed)_
 
 - **Location:** [src/commands.ts](../src/commands.ts#L381-L408), [src/commands.ts](../src/commands.ts#L682-L694), [src/commands.ts](../src/commands.ts#L1071-L1095) | **Confidence:** High
 - **Problem:** Port probes and `ls` status/branch queries run sequentially per slot and repo.
