@@ -88,7 +88,7 @@ describe("cloneRepo", () => {
     expect(await readHeadBranch(slotDir)).toBeNull();
   });
 
-  // the FSG parser keeps files like 'AP:name.json' that NTFS cannot hold; the source
+  // a real repo can hold files like 'AP:name.json' that NTFS cannot check out; the source
   // checkout has core.protectNTFS=false and marks them skip-worktree. A clone must copy
   // both or its checkout fails with 'invalid path'.
   it("keeps skip-worktree paths and core.protectNTFS of the source checkout", async () => {
