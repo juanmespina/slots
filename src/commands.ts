@@ -222,6 +222,20 @@ async function upUnlocked(
       }),
     ),
   };
+  const slotPaths = paths(config, slot, wanted);
+  // a busy port is found before the slow clones; it is checked again on the slot model
+  // below, which also catches a program that binds in between
+  const candidates = starting ?? new Set(Object.keys(model.services));
+  const notRunning = (states: Map<string, string>) =>
+    new Set(
+      [...candidates].filter((name) => !["running", "paused"].includes(states.get(name) ?? "")),
+    );
+  await assertPortsFree(
+    model,
+    notRunning(await serviceStates(slotPaths.project)),
+    slot * config.portStep,
+  );
+
   // every switching clone is validated before any is deleted, so a failure leaves them all
   const switching = cloneToWorktreeSwitches(slot, root, readState(root, slot), wanted);
   for (const name of switching) {
@@ -246,7 +260,6 @@ async function upUnlocked(
     console.log(`[${name}] removed the clone; using worktree ${worktrees.get(name)}`);
   }
 
-  const slotPaths = paths(config, slot, wanted);
   const templates = templateContext(config, slot, slotPaths.repoDirs);
   await mkdir(root, { recursive: true });
 
@@ -309,14 +322,8 @@ async function upUnlocked(
   assertCloneLinksSafe(slotModel, slotRepos);
   await writePrivateFile(slotPaths.composeFile, JSON.stringify(slotModel, null, 2) + "\n");
   await capture(...compose(slotPaths.project, slotPaths.composeFile, ["config", "--quiet"]));
-  // a running or paused container holds its own ports, so only services without one are
-  // checked (a partial-stack up must still check the services it is about to create)
-  const states = await serviceStates(slotPaths.project);
-  const candidates = starting ?? new Set(Object.keys(slotModel.services));
-  const notRunning = new Set(
-    [...candidates].filter((name) => !["running", "paused"].includes(states.get(name) ?? "")),
-  );
-  await assertPortsFree(slotModel, notRunning);
+  // checked again on the final model: a program may have bound the port during the clones
+  await assertPortsFree(slotModel, notRunning(await serviceStates(slotPaths.project)));
 
   for (const repo of cloned) {
     const dir = repoDir(slotPaths.repoDirs, repo.name);

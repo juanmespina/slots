@@ -18,21 +18,27 @@ function bindError(protocol: string, port: number, host: string): Promise<string
     server.listen(port, host, () => server.close(() => resolve(null)));
   });
 }
-/** Throws when a published host port of `model` cannot be bound, naming each service. */
+/**
+ * Throws when a published host port of `model` cannot be bound, naming each service.
+ * `offset` shifts every published port first, so a slot's ports can be checked on the
+ * main compose model before the slot model is built.
+ */
 export async function assertPortsFree(
   model: ComposeModel,
   only: Set<string> | null = null,
+  offset = 0,
 ): Promise<void> {
   const probes: { name: string; protocol: string; host: string; number: number }[] = [];
   for (const [name, service] of Object.entries(model.services)) {
     if (only && !only.has(name)) continue;
     for (const port of servicePorts(service)) {
-      if (!port.published) continue;
+      // '0' asks Docker for an ephemeral host port: nothing to probe
+      if (!port.published || String(port.published) === "0") continue;
       const protocol = typeof port.protocol === "string" ? port.protocol : "tcp";
       if (protocol !== "tcp" && protocol !== "udp") continue;
       const host =
         typeof port.host_ip === "string" && port.host_ip !== "" ? port.host_ip : "0.0.0.0";
-      probes.push({ name, protocol, host, number: Number(port.published) });
+      probes.push({ name, protocol, host, number: Number(port.published) + offset });
     }
   }
   const problems = (

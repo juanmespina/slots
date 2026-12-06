@@ -86,6 +86,29 @@ describe.skipIf(!dockerAvailable)("up", () => {
     expect(existsSync(slotFolder())).toBe(false);
   });
 
+  // parallel Docker work in other test files can make the compose calls slow
+  it(
+    "reports a busy host port before cloning, leaving no clone folders",
+    { timeout: 90_000 },
+    async () => {
+      writeFileSync(
+        path.join(dir, "docker-compose.yml"),
+        'services:\n  app:\n    image: busybox\n    ports:\n      - "4000:80"\n',
+      );
+      // slot 1 shifts 4000 by portStep 100, so 4100 is the port `up` will need
+      const busy = createServer().listen(4100, "0.0.0.0");
+      await new Promise<void>((resolve) => busy.once("listening", resolve));
+      try {
+        await expect(up(context(), 1, { branch: "b" })).rejects.toThrow(/4100\/tcp.*EADDRINUSE/);
+      } finally {
+        await new Promise((resolve) => busy.close(resolve));
+      }
+      expect(existsSync(path.join(slotFolder(), "api"))).toBe(false);
+      expect(existsSync(path.join(slotFolder(), "web"))).toBe(false);
+      expect(existsSync(path.join(slotFolder(), "slot.json"))).toBe(false);
+    },
+  );
+
   it("fails when a bind-mount source does not exist instead of letting Docker mkdir it", async () => {
     writeFileSync(
       path.join(dir, "docker-compose.yml"),
