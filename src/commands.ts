@@ -264,112 +264,126 @@ async function upUnlocked(
   await mkdir(root, { recursive: true });
 
   const environments = new Map<string, Record<string, string>>();
-  for (const repo of config.repos) {
-    const dir = repoDir(slotPaths.repoDirs, repo.name);
-    if (worktrees.has(repo.name)) {
-      // a worktree is the user's own folder: copy what is missing, never overwrite
-      const missing = repo.env.copy.filter((file) => !existsSync(path.join(dir, file)));
-      await copyEnvFiles(repo.path, dir, repo.env.copy);
-      for (const file of missing) console.log(`[${repo.name}] copied ${file} into the worktree`);
-      const entries = Object.entries(repo.env.set);
-      if (entries.length > 0) {
-        environments.set(
-          repo.name,
-          Object.fromEntries(
-            entries.map(([key, value]) => [key, renderTemplate(value, templates)]),
-          ),
-        );
-        console.warn(
-          `[${repo.name}] env.set values go to the Compose environment of the services that use this worktree; apps that read .env themselves will not see them`,
-        );
-      }
-      continue;
-    }
-    if (!existsSync(path.join(dir, ".git"))) {
-      console.log(`[${repo.name}] cloning ${repo.path}`);
-      await cloneRepo(repo.path, dir, [cloneBranch, repo.branchFrom]);
-    }
-    await copyEnvFiles(repo.path, dir, repo.env.copy);
-    await setEnvValues(dir, repo.env.set, templates, repo.env.copy);
-  }
-
-  warnShiftedPorts(config, model, slot, slotPaths.repoDirs, starting);
-
-  const slotRepos = config.repos.map((repo) => {
-    const environment = environments.get(repo.name);
-    const slotPath = repoDir(slotPaths.repoDirs, repo.name);
-    return {
-      name: repo.name,
-      sourcePath: repo.path,
-      slotPath,
-      hasGit: existsSync(path.join(slotPath, ".git")),
-      ...(environment ? { environment } : {}),
-    };
-  });
-  const slotModel = toSlotCompose(model, {
-    projectName: slotPaths.project,
-    slot,
-    maxSlots: config.maxSlots,
-    portStep: config.portStep,
-    repos: slotRepos,
-    memory: config.memory,
-    serviceMemory: Object.fromEntries(
-      Object.entries(config.services).flatMap(([name, s]) =>
-        s.memory === undefined ? [] : [[name, s.memory]],
-      ),
-    ),
-  });
-  assertCloneLinksSafe(slotModel, slotRepos);
-  await writePrivateFile(slotPaths.composeFile, JSON.stringify(slotModel, null, 2) + "\n");
-  await capture(...compose(slotPaths.project, slotPaths.composeFile, ["config", "--quiet"]));
-  // checked again on the final model: a program may have bound the port during the clones
-  await assertPortsFree(slotModel, notRunning(await serviceStates(slotPaths.project)));
-
-  for (const repo of cloned) {
-    const dir = repoDir(slotPaths.repoDirs, repo.name);
-    const result = await checkoutBranch(dir, repo.path, cloneBranch, repo.branchFrom);
-    console.log(`[${repo.name}] branch ${branch} (${result})`);
-  }
-
-  // written only after the clones and branches above succeeded, so a mid-up failure never
-  // leaves slot.json claiming a mode or branch the folders do not have
-  await writePrivateFile(slotPaths.stateFile, JSON.stringify(wanted, null, 2) + "\n");
-
-  // running containers may have created a link since the first check
-  assertCloneLinksSafe(slotModel, slotRepos);
-  const missing = missingBindSources(slotModel);
-  if (missing.length > 0) {
-    throw new SlotsError(
-      `bind-mount sources do not exist, and Docker would create them as empty folders:\n  ${missing.join("\n  ")}`,
-    );
-  }
-  await seedVolumes(slotPaths.project, slotModel, config.volumes, model.name);
   try {
-    // bake refuses paths it was not granted (a dockerfile outside the build context);
-    // slots.yaml is trusted input, so the entitlement check is disabled for those builds
-    const bakeOff = buildReadAllowances(slotModel).length > 0;
-    await stream(
-      ...compose(slotPaths.project, slotPaths.composeFile, ["up", "-d", "--build", ...services]),
-      { cwd: slotPaths.root, ...(bakeOff ? { env: BAKE_ENTITLEMENTS_OFF } : {}) },
-    );
+    for (const repo of config.repos) {
+      const dir = repoDir(slotPaths.repoDirs, repo.name);
+      if (worktrees.has(repo.name)) {
+        // a worktree is the user's own folder: copy what is missing, never overwrite
+        const missing = repo.env.copy.filter((file) => !existsSync(path.join(dir, file)));
+        await copyEnvFiles(repo.path, dir, repo.env.copy);
+        for (const file of missing) console.log(`[${repo.name}] copied ${file} into the worktree`);
+        const entries = Object.entries(repo.env.set);
+        if (entries.length > 0) {
+          environments.set(
+            repo.name,
+            Object.fromEntries(
+              entries.map(([key, value]) => [key, renderTemplate(value, templates)]),
+            ),
+          );
+          console.warn(
+            `[${repo.name}] env.set values go to the Compose environment of the services that use this worktree; apps that read .env themselves will not see them`,
+          );
+        }
+        continue;
+      }
+      if (!existsSync(path.join(dir, ".git"))) {
+        console.log(`[${repo.name}] cloning ${repo.path}`);
+        await cloneRepo(repo.path, dir, [cloneBranch, repo.branchFrom]);
+      }
+      await copyEnvFiles(repo.path, dir, repo.env.copy);
+      await setEnvValues(dir, repo.env.set, templates, repo.env.copy);
+    }
 
-    const noWait = waitExclusions(config);
-    await waitUntilHealthy(slotPaths, slotModel, starting, noWait);
-    await warnUnhealthy(slotPaths, noWait);
-  } catch (error) {
-    console.log(`\nslot ${slot} did not come up. Its folders and ports:`);
+    warnShiftedPorts(config, model, slot, slotPaths.repoDirs, starting);
+
+    const slotRepos = config.repos.map((repo) => {
+      const environment = environments.get(repo.name);
+      const slotPath = repoDir(slotPaths.repoDirs, repo.name);
+      return {
+        name: repo.name,
+        sourcePath: repo.path,
+        slotPath,
+        hasGit: existsSync(path.join(slotPath, ".git")),
+        ...(environment ? { environment } : {}),
+      };
+    });
+    const slotModel = toSlotCompose(model, {
+      projectName: slotPaths.project,
+      slot,
+      maxSlots: config.maxSlots,
+      portStep: config.portStep,
+      repos: slotRepos,
+      memory: config.memory,
+      serviceMemory: Object.fromEntries(
+        Object.entries(config.services).flatMap(([name, s]) =>
+          s.memory === undefined ? [] : [[name, s.memory]],
+        ),
+      ),
+    });
+    assertCloneLinksSafe(slotModel, slotRepos);
+    await writePrivateFile(slotPaths.composeFile, JSON.stringify(slotModel, null, 2) + "\n");
+    await capture(...compose(slotPaths.project, slotPaths.composeFile, ["config", "--quiet"]));
+    // checked again on the final model: a program may have bound the port during the clones
+    await assertPortsFree(slotModel, notRunning(await serviceStates(slotPaths.project)));
+
+    for (const repo of cloned) {
+      const dir = repoDir(slotPaths.repoDirs, repo.name);
+      const result = await checkoutBranch(dir, repo.path, cloneBranch, repo.branchFrom);
+      console.log(`[${repo.name}] branch ${branch} (${result})`);
+    }
+
+    // written only after the clones and branches above succeeded, so a mid-up failure never
+    // leaves slot.json claiming a mode or branch the folders do not have
+    await writePrivateFile(slotPaths.stateFile, JSON.stringify(wanted, null, 2) + "\n");
+
+    // running containers may have created a link since the first check
+    assertCloneLinksSafe(slotModel, slotRepos);
+    const missing = missingBindSources(slotModel);
+    if (missing.length > 0) {
+      throw new SlotsError(
+        `bind-mount sources do not exist, and Docker would create them as empty folders:\n  ${missing.join("\n  ")}`,
+      );
+    }
+    await seedVolumes(slotPaths.project, slotModel, config.volumes, model.name);
+    try {
+      // bake refuses paths it was not granted (a dockerfile outside the build context);
+      // slots.yaml is trusted input, so the entitlement check is disabled for those builds
+      const bakeOff = buildReadAllowances(slotModel).length > 0;
+      await stream(
+        ...compose(slotPaths.project, slotPaths.composeFile, ["up", "-d", "--build", ...services]),
+        { cwd: slotPaths.root, ...(bakeOff ? { env: BAKE_ENTITLEMENTS_OFF } : {}) },
+      );
+
+      const noWait = waitExclusions(config);
+      await waitUntilHealthy(slotPaths, slotModel, starting, noWait);
+      await warnUnhealthy(slotPaths, noWait);
+    } catch (error) {
+      console.log(`\nslot ${slot} did not come up. Its folders and ports:`);
+      for (const [name, dir] of Object.entries(slotPaths.repoDirs))
+        console.log(`  ${name}: ${dir}`);
+      for (const line of describePorts(slotModel, starting)) console.log(`  ${line}`);
+      throw error;
+    }
+
+    for (const hook of config.hooks.onUp) {
+      await shell(renderTemplate(hook, templates, shellQuote), { cwd: slotPaths.root });
+    }
+
+    console.log(`\nSlot ${slot} is up. Work in these folders and push with git:`);
     for (const [name, dir] of Object.entries(slotPaths.repoDirs)) console.log(`  ${name}: ${dir}`);
     for (const line of describePorts(slotModel, starting)) console.log(`  ${line}`);
+  } catch (error) {
+    // a clone left on the source's detached HEAD looks like --branch was ignored; say so
+    for (const repo of cloned) {
+      const dir = repoDir(slotPaths.repoDirs, repo.name);
+      if (existsSync(path.join(dir, ".git")) && (await readHeadBranch(dir)) !== cloneBranch) {
+        console.warn(
+          `[${repo.name}] ${dir} was cloned but is not on ${cloneBranch} yet; run 'slots up ${slot} --branch ${cloneBranch}' again to finish`,
+        );
+      }
+    }
     throw error;
   }
-
-  for (const hook of config.hooks.onUp) {
-    await shell(renderTemplate(hook, templates, shellQuote), { cwd: slotPaths.root });
-  }
-
-  console.log(`\nSlot ${slot} is up. Work in these folders and push with git:`);
-  for (const [name, dir] of Object.entries(slotPaths.repoDirs)) console.log(`  ${name}: ${dir}`);
-  for (const line of describePorts(slotModel, starting)) console.log(`  ${line}`);
 }
 
 /**
