@@ -266,7 +266,12 @@ describe.skipIf(process.platform === "win32")("env file permissions", () => {
     expect(mode(path.join(dest, ".env"))).toBe(0o644);
   });
 
-  it("does not expose a copy that the source's folders hid from other users", async () => {
+  it("does not expose a copy that the source's folders hid from other users", async (ctx) => {
+    // on macOS the temp folder is private to the user, so no copy there is reachable anyway
+    for (let dir = path.dirname(root); ; dir = path.dirname(dir)) {
+      if (!(statSync(dir).mode & 0o001)) ctx.skip();
+      if (path.dirname(dir) === dir) break;
+    }
     chmodSync(root, 0o755);
     chmodSync(source, 0o700);
     chmodSync(dest, 0o755);
