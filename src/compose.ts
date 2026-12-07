@@ -242,6 +242,11 @@ export interface PublishedPort {
   hostIp: string | null;
 }
 
+/** A published port of 0 (in any spelling, like "00") asks Docker for an ephemeral host port. */
+export function isEphemeralPort(published: unknown): boolean {
+  return /^0+$/.test(String(published));
+}
+
 export function publishedPorts(model: ComposeModel): PublishedPort[] {
   const found: PublishedPort[] = [];
   for (const [service, definition] of Object.entries(model.services)) {
@@ -250,8 +255,8 @@ export function publishedPorts(model: ComposeModel): PublishedPort[] {
       const port = asObject(entry);
       const published = port?.published;
       if (published === undefined || published === null || published === "") continue;
-      // '0' asks Docker for an ephemeral host port: nothing to shift or collide on
-      if (String(published) === "0") continue;
+      // nothing to shift or collide on
+      if (isEphemeralPort(published)) continue;
       if (!/^\d+$/.test(String(published))) {
         throw new ComposeError(
           `service '${service}': unsupported published port '${String(published)}' (port ranges are not supported)`,
@@ -351,6 +356,8 @@ export function toSlotCompose(model: ComposeModel, options: SlotComposeOptions):
       const resources = asObject(deploy.resources) ?? {};
       const limits = asObject(resources.limits) ?? {};
       limits.memory = memory;
+      // Compose rejects a mem_limit that differs from deploy.resources.limits.memory
+      delete service.mem_limit;
       resources.limits = limits;
       deploy.resources = resources;
       service.deploy = deploy;
@@ -359,7 +366,13 @@ export function toSlotCompose(model: ComposeModel, options: SlotComposeOptions):
       for (const entry of service.ports) {
         const port = asObject(entry);
         const published = port?.published;
-        if (port && published !== undefined && published !== null && published !== "") {
+        if (
+          port &&
+          published !== undefined &&
+          published !== null &&
+          published !== "" &&
+          !isEphemeralPort(published)
+        ) {
           port.published = String(Number(published) + offset);
         }
       }

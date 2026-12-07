@@ -1,5 +1,5 @@
-import { constants, lstatSync } from "node:fs";
-import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstatSync, statSync } from "node:fs";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { assertNoSymlinks } from "./safefs.ts";
 
@@ -53,10 +53,25 @@ function insideRepo(repoDir: string, relative: string): string {
   return resolved;
 }
 
+// The permission classes (group 0o070, other 0o007) that can reach `file` through its parent
+// folders: a class without search (x) permission on any parent cannot open the file.
+function reachableClasses(file: string): number {
+  if (process.platform === "win32") return 0o077;
+  let classes = 0o077;
+  for (let dir = path.dirname(path.resolve(file)); ; dir = path.dirname(dir)) {
+    const mode = statSync(dir).mode;
+    if (!(mode & 0o001)) classes &= ~0o007;
+    if (!(mode & 0o011)) classes &= ~0o070;
+    if (path.dirname(dir) === dir) return classes;
+  }
+}
+
 /**
  * Copies gitignored files (such as `.env`) from the main checkout into the clone.
  * Files that already exist in the clone are kept, so edits made in the slot survive
  * and a repeated `up` after a failed first run fills in what is missing.
+ * A copy keeps the file's mode, minus the group/other access that the source's folders
+ * denied and the destination's folders would grant, so a secret is never more exposed.
  */
 export async function copyEnvFiles(source: string, dest: string, files: string[]): Promise<void> {
   for (const file of files) {
@@ -65,15 +80,27 @@ export async function copyEnvFiles(source: string, dest: string, files: string[]
     assertNoSymlinks(dest, to);
     if (exists(to)) continue;
     await mkdir(path.dirname(to), { recursive: true });
+    let content: Buffer;
+    let mode: number;
     try {
-      // COPYFILE_EXCL fails instead of writing through anything that appeared since the check
-      await copyFile(from, to, constants.COPYFILE_EXCL);
+      content = await readFile(from);
+      mode = statSync(from).mode & 0o777;
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "EEXIST") continue;
-      if (code === "ENOENT") throw new EnvError(`env file not found in main checkout: ${from}`);
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new EnvError(`env file not found in main checkout: ${from}`);
+      }
       throw error;
     }
+    mode &= ~(reachableClasses(to) & ~reachableClasses(from));
+    try {
+      // "wx" fails instead of writing through anything that appeared since the check
+      await writeFile(to, content, { flag: "wx", mode });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw error;
+    }
+    // the umask may have removed bits the source has
+    await chmod(to, mode);
   }
 }
 
@@ -152,8 +179,12 @@ async function setEnvFile(
 
   assertNoSymlinks(repoDir, file);
   let text = "";
+  // a rewrite keeps the access the file already grants (a container user may read it);
+  // a new file is private, as .env files hold secrets
+  let mode = 0o600;
   try {
     text = await readFile(file, "utf8");
+    mode = statSync(file).mode & 0o777;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
@@ -176,9 +207,10 @@ async function setEnvFile(
   // rename replaces a link planted at `file` instead of following it; "wx" refuses an existing temp name
   const temporary = `${file}.slots-${process.pid}.tmp`;
   await rm(temporary, { force: true });
-  // mode 0600: .env files hold secrets; the umask default would make them world-readable
-  await writeFile(temporary, lines.join(eol) + eol, { flag: "wx", mode: 0o600 });
+  await writeFile(temporary, lines.join(eol) + eol, { flag: "wx", mode });
   try {
+    // the umask may have removed bits the old file had
+    await chmod(temporary, mode);
     await rename(temporary, file);
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => {});

@@ -1,9 +1,11 @@
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -238,5 +240,39 @@ describe("findPortReferences", () => {
 
   it("returns nothing for an empty file", () => {
     expect(find("")).toEqual([]);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("env file permissions", () => {
+  const mode = (file: string) => statSync(file).mode & 0o777;
+
+  it("keeps the mode of a file it rewrites, so a container user can still read it", async () => {
+    writeFileSync(path.join(dest, ".env"), "A=1\n");
+    chmodSync(path.join(dest, ".env"), 0o644);
+    await setEnvValues(dest, { A: "2" }, context);
+    expect(mode(path.join(dest, ".env"))).toBe(0o644);
+  });
+
+  it("creates a new env file private", async () => {
+    await setEnvValues(dest, { A: "1" }, context);
+    expect(mode(path.join(dest, ".env"))).toBe(0o600);
+  });
+
+  it("keeps the source mode when the source is as reachable as the copy", async () => {
+    chmodSync(root, 0o755);
+    writeFileSync(path.join(source, ".env"), "A=1\n");
+    chmodSync(path.join(source, ".env"), 0o644);
+    await copyEnvFiles(source, dest, [".env"]);
+    expect(mode(path.join(dest, ".env"))).toBe(0o644);
+  });
+
+  it("does not expose a copy that the source's folders hid from other users", async () => {
+    chmodSync(root, 0o755);
+    chmodSync(source, 0o700);
+    chmodSync(dest, 0o755);
+    writeFileSync(path.join(source, ".env"), "SECRET=1\n");
+    chmodSync(path.join(source, ".env"), 0o644);
+    await copyEnvFiles(source, dest, [".env"]);
+    expect(mode(path.join(dest, ".env"))).toBe(0o600);
   });
 });

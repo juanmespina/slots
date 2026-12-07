@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
 import {
   existsSync,
@@ -29,6 +29,7 @@ import {
   type CommandContext,
 } from "../src/commands.ts";
 import { loadConfig } from "../src/config.ts";
+import { processStartTime } from "../src/lock.ts";
 import { dockerAvailable } from "./docker.ts";
 
 // Error paths that fail before any container is started.
@@ -121,6 +122,21 @@ describe.skipIf(!dockerAvailable)("up", () => {
       /bind-mount sources do not exist.*missing\.env/s,
     );
     expect(existsSync(path.join(dir, "missing.env"))).toBe(false);
+  });
+
+  it("ignores a missing bind source of a service it does not start", async () => {
+    writeFileSync(
+      path.join(dir, "docker-compose.yml"),
+      'services:\n  web:\n    image: busybox\n    command: ["sleep", "60"]\n  worker:\n    image: busybox\n    volumes:\n      - ./missing.env:/app/.env\n',
+    );
+    const api = makeCheckout("wta");
+    const web = makeCheckout("wtw");
+    try {
+      await up(context(), 1, { worktrees: [`api=${api}`, `web=${web}`], services: ["web"] });
+      expect(existsSync(path.join(dir, "missing.env"))).toBe(false);
+    } finally {
+      await down(context(), 1, true).catch(() => {});
+    }
   });
 
   it("applies the configured memory cap to the running container", async () => {
@@ -269,13 +285,67 @@ describe.skipIf(!dockerAvailable)("up with --worktree", () => {
 
     writeFileSync(path.join(clone, "dirty.txt"), "x");
     await expect(upWith([`api=${checkout}`], "b")).rejects.toThrow(
-      /the clone has uncommitted changes.*'slots down 1'/,
+      /cannot remove the clone: uncommitted changes.*'slots down 1'/,
     );
 
     rmSync(path.join(clone, "dirty.txt"));
     // the switch removes just this clone; the later failure is web, which is not a repo
     await expect(upWith([`api=${checkout}`], "b")).rejects.toThrow(/web/);
     expect(existsSync(clone)).toBe(false);
+  });
+
+  it("refuses to remove a clone folder whose files it cannot inspect", async () => {
+    const checkout = makeCheckout("wt");
+    const clone = path.join(slotFolder(), "api");
+    mkdirSync(clone, { recursive: true });
+    writeFileSync(path.join(clone, "app.ts"), "edited");
+    writeState({ api: { branch: "b" }, web: { branch: "b" } });
+
+    await expect(upWith([`api=${checkout}`], "b")).rejects.toThrow(
+      /cannot remove the clone: folder is not empty but is not a git clone/,
+    );
+    expect(existsSync(path.join(clone, "app.ts"))).toBe(true);
+
+    mkdirSync(path.join(clone, ".git"));
+    await expect(upWith([`api=${checkout}`], "b")).rejects.toThrow(
+      /cannot remove the clone: the \.git data is unreadable/,
+    );
+    expect(existsSync(path.join(clone, "app.ts"))).toBe(true);
+  });
+
+  it("refuses a worktree that is the clone being removed", async () => {
+    const clone = path.join(slotFolder(), "api");
+    mkdirSync(clone, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: clone, stdio: "ignore" });
+    writeState({ api: { branch: "b" }, web: { branch: "b" } });
+
+    await expect(upWith([`api=${clone}`], "b")).rejects.toThrow(
+      /--worktree api: .* uses the Git data of .*which switching to a worktree deletes/,
+    );
+    expect(existsSync(path.join(clone, ".git"))).toBe(true);
+  });
+
+  it("refuses a linked worktree made from the clone being removed", async () => {
+    const clone = path.join(slotFolder(), "api");
+    mkdirSync(clone, { recursive: true });
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+        cwd,
+        stdio: "ignore",
+      });
+    git(clone, "init", "-b", "main");
+    git(clone, "commit", "--allow-empty", "-m", "i");
+    git(dir, "init", "--bare", "-b", "main", "remote.git");
+    git(clone, "remote", "add", "origin", path.join(dir, "remote.git"));
+    git(clone, "push", "origin", "main");
+    const linked = path.join(dir, "linked");
+    git(clone, "worktree", "add", "-b", "other", linked);
+    writeState({ api: { branch: "b" }, web: { branch: "b" } });
+
+    await expect(upWith([`api=${linked}`], "b")).rejects.toThrow(
+      /--worktree api: .* uses the Git data of /,
+    );
+    expect(existsSync(path.join(clone, ".git"))).toBe(true);
   });
 
   it("refuses a slot whose repo used another worktree", async () => {
@@ -294,7 +364,8 @@ describe.skipIf(!dockerAvailable)("up with --worktree", () => {
   it("treats a slot folder without slot.json that holds a clone as clone mode", async () => {
     const checkout = makeCheckout("wt");
     const clone = path.join(slotFolder(), "api");
-    mkdirSync(path.join(clone, ".git"), { recursive: true });
+    mkdirSync(clone, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: clone, stdio: "ignore" });
     // the legacy clone switches to the worktree; the later failure is web, not a repo
     await expect(upWith([`api=${checkout}`], "b")).rejects.toThrow(/web/);
     expect(existsSync(clone)).toBe(false);
@@ -321,6 +392,38 @@ describe.skipIf(!dockerAvailable)("down", () => {
     await expect(down(ctx, 1, false)).rejects.toThrow(/exit 1/);
 
     expect(existsSync(path.join(slotRoot, "keep.txt"))).toBe(true);
+  });
+});
+
+describe.skipIf(!dockerAvailable || process.platform === "win32")("down with a watch.pid", () => {
+  async function recorded(started: (pid: number) => Promise<string | null>) {
+    const child = spawn("sleep", ["30"], { stdio: "ignore" });
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    const pid = child.pid as number;
+    mkdirSync(slotFolder(), { recursive: true });
+    writeFileSync(
+      path.join(slotFolder(), "watch.pid"),
+      JSON.stringify({ pid, started: await started(pid) }),
+    );
+    return { child, exited };
+  }
+
+  it("kills the recorded watch when its pid and start time match", async () => {
+    const { exited } = await recorded(processStartTime);
+    await down(context(), 1, false);
+    await exited;
+    expect(existsSync(slotFolder())).toBe(false);
+  });
+
+  it("leaves a process alone whose start time does not match the record", async () => {
+    const { child } = await recorded(async () => "Thu Jan  1 00:00:00 1970");
+    try {
+      await down(context(), 1, false);
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+    } finally {
+      child.kill();
+    }
   });
 });
 

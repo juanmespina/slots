@@ -67,7 +67,7 @@ Other option: `--config <file>` (default `./slots.yaml`). `slot.json` in the slo
 ## Slot lifecycle
 
 - `up` creates or updates a slot, `stop` and `start` pause and resume its containers, `down` removes it.
-- `up`, `down`, `stop` and `start` take a lock file, `<slotsDir>/<name>/<n>.lock`, that holds the process id of the running command. A second command on the same slot fails with `slot <n> is busy`. A lock left by a process that no longer exists is replaced. `ls`, `context` and `watch` take no lock (`watch` runs until you stop it). `watch` records its process id in `<slot>/watch.pid`; `down` kills that process tree first, because a `compose watch` left behind keeps the slot folder locked on Windows.
+- `up`, `down`, `stop` and `start` take a lock file, `<slotsDir>/<name>/<n>.lock`, that holds the process id of the running command. A second command on the same slot fails with `slot <n> is busy`. A lock left by a process that no longer exists is replaced. `ls`, `context` and `watch` take no lock (`watch` runs until you stop it). `watch` records its process id and start time in `<slot>/watch.pid`; `down` kills that process tree first, because a `compose watch` left behind keeps the slot folder locked on Windows. A process whose start time does not match (the OS reused the id after `watch` was killed) is left alone.
 - If `up` fails midway (for example a clone fails), `slots ls` shows the slot as `not brought up` while it has no compose file. Fix the cause and run `slots up` again: finished clones are reused. `slots down` removes the slot, including leftover `*.partial` clone folders.
 
 ## Working in a slot
@@ -93,7 +93,7 @@ slots up 1 --worktree api=../api-task --worktree web=../web-task
 slots up 2 --branch feature/x --worktree api=../api-task   # web is cloned on feature/x
 ```
 
-A repo named with `--worktree` uses that existing folder directly: services build from and bind-mount it, so uncommitted and new files run immediately. The path must be the top folder of a Git checkout or worktree. `--branch` is needed only when at least one repo is cloned. Repeat `up` with the same `--worktree` values to rebuild. Switching a repo from clone to worktree removes just that repo's clone folder (after the same dirty/unpushed checks `down` uses); the other repos of the slot are untouched. The other direction, or another worktree, needs `slots down <n>` first.
+A repo named with `--worktree` uses that existing folder directly: services build from and bind-mount it, so uncommitted and new files run immediately. The path must be the top folder of a Git checkout or worktree. `--branch` is needed only when at least one repo is cloned. Repeat `up` with the same `--worktree` values to rebuild. Switching a repo from clone to worktree removes just that repo's clone folder (after the same checks `down` uses: uncommitted or unpushed work, a non-empty folder without `.git`, unreadable Git data); the other repos of the slot are untouched. It refuses a worktree that is that clone or was made from it with `git worktree add`, since deleting the clone would delete its Git data. The other direction, or another worktree, needs `slots down <n>` first.
 
 - **What slots writes into a worktree:** only the files of `env.copy` that are missing there, copied from the main checkout and never overwritten. `env.set` writes no file there. A mounted file missing in the worktree stops `up` before Compose can create it as an empty folder.
 - **Env values:** the rendered `env.set` values go into the Compose `environment` of every service that builds from or bind-mounts a path inside that worktree. An app that reads `.env` itself (not through the container environment) does not see them; `up` warns once per such repo.
@@ -105,7 +105,7 @@ A repo named with `--worktree` uses that existing folder directly: services buil
 
 A service container can create symlinks or junctions in a clone it mounts, and Docker on the host follows them. So:
 
-- Before `slots` reads or writes a file in a clone (`env.copy`, `env.set`, the HEAD file) it checks every part of the path and refuses a link. `.env` is replaced by renaming a new file over it, which never writes through a link. A race between the check and the write is still possible while a container runs; the check guards against planted links, it is not a lock.
+- Before `slots` reads or writes a file in a clone (`env.copy`, `env.set`, the HEAD file) it checks every part of the path and refuses a link. `.env` is replaced by renaming a new file over it, which never writes through a link. The new file keeps the old file's mode (a container user may need to read it); a file `env.set` creates is mode 0600. An `env.copy` copy keeps the source's mode, minus group/other access that the source's parent folders deny and the destination's would grant. A race between the check and the write is still possible while a container runs; the check guards against planted links, it is not a lock.
 - Before `compose up` and `slots watch`, it checks every path of the slot model that lies inside a clone (bind sources, `env_file`, watch paths, build contexts and dockerfiles, secrets, configs) and refuses a link there.
 
 ## How a slot compose file is built

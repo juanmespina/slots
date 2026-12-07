@@ -1,6 +1,6 @@
 import { createSocket } from "node:dgram";
 import { createServer } from "node:net";
-import type { ComposeModel } from "./compose.ts";
+import { isEphemeralPort, type ComposeModel } from "./compose.ts";
 import { SlotsError } from "./errors.ts";
 
 // Listening on the port is the same bind Docker will attempt, so it fails for the same reasons.
@@ -32,8 +32,7 @@ export async function assertPortsFree(
   for (const [name, service] of Object.entries(model.services)) {
     if (only && !only.has(name)) continue;
     for (const port of servicePorts(service)) {
-      // '0' asks Docker for an ephemeral host port: nothing to probe
-      if (!port.published || String(port.published) === "0") continue;
+      if (!port.published || isEphemeralPort(port.published)) continue;
       const protocol = typeof port.protocol === "string" ? port.protocol : "tcp";
       if (protocol !== "tcp" && protocol !== "udp") continue;
       const host =

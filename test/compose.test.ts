@@ -146,6 +146,32 @@ describe("toSlotCompose", () => {
     expect(service(result, "db").deploy).toEqual({ resources: { limits: { memory: "2g" } } });
   });
 
+  it("drops a mem_limit that would conflict with the slot's memory cap", () => {
+    const model: ComposeModel = { services: { api: { mem_limit: "268435456" } } };
+    const result = toSlotCompose(model, options({ repos: [], memory: "2g" }));
+    expect(service(result, "api")).not.toHaveProperty("mem_limit");
+    expect(service(result, "api").deploy).toEqual({ resources: { limits: { memory: "2g" } } });
+  });
+
+  it("keeps mem_limit when no memory cap is configured", () => {
+    const model: ComposeModel = { services: { api: { mem_limit: "268435456" } } };
+    expect(service(toSlotCompose(model, options({ repos: [] })), "api").mem_limit).toBe(
+      "268435456",
+    );
+  });
+
+  it.each(["0", "00", 0])("leaves an ephemeral published port %j for Docker to pick", (zero) => {
+    const model: ComposeModel = {
+      services: {
+        a: { ports: [{ target: 80, published: zero }] },
+        b: { ports: [{ target: 81, published: zero }] },
+      },
+    };
+    const result = toSlotCompose(model, options({ repos: [] }));
+    expect(service(result, "a").ports).toEqual([{ target: 80, published: zero }]);
+    expect(service(result, "b").ports).toEqual([{ target: 81, published: zero }]);
+  });
+
   it("leaves services untouched when no memory limit is configured", () => {
     const model: ComposeModel = { services: { api: { image: "x" } } };
     expect(service(toSlotCompose(model, options({ repos: [] })), "api").deploy).toBeUndefined();

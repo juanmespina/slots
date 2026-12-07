@@ -3,6 +3,7 @@ import { link, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Config } from "./config.ts";
 import { SlotsError } from "./errors.ts";
+import { capture } from "./process.ts";
 import { assertSlot, type CommandContext } from "./state.ts";
 
 export function isProcessAlive(pid: number): boolean {
@@ -12,6 +13,31 @@ export function isProcessAlive(pid: number): boolean {
   } catch (error) {
     // EPERM: the process exists but belongs to someone else
     return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * An opaque start-time token for `pid`, or null when the process is gone or the time cannot be
+ * read. A pid can be reused; the pid and this token together name one process.
+ */
+export async function processStartTime(pid: number): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const out =
+      process.platform === "win32"
+        ? await capture("powershell", [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
+          ])
+        : await capture("ps", ["-o", "lstart=", "-p", String(pid)], {
+            env: { ...process.env, LC_ALL: "C" },
+          });
+    const token = out.trim();
+    return token === "" ? null : token;
+  } catch {
+    return null;
   }
 }
 

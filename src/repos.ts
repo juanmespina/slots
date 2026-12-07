@@ -118,20 +118,14 @@ export async function checkoutBranch(
   }
   const localInMain = await mainBranchHead(source, branch);
   if (localInMain) {
-    // an older clone may not hold the object; fetch the branch ref into a temp branch first
+    // an older clone may not hold the object; fetch it into FETCH_HEAD only, so no branch
+    // of the clone (which may hold slot work) is written or deleted
     let start = localInMain;
     if (!(await refExists(dir, `${localInMain}^{commit}`))) {
-      await hostGit(
-        dir,
-        "fetch",
-        "--no-tags",
-        source,
-        `+refs/heads/${branch}:refs/heads/__slots-fetch`,
-      );
-      start = "__slots-fetch";
+      await hostGit(dir, "fetch", "--no-tags", source, `refs/heads/${branch}`);
+      start = "FETCH_HEAD";
     }
     await hostGit(dir, "checkout", "-b", branch, "--no-track", start);
-    if (start !== localInMain) await hostGit(dir, "branch", "-D", start);
     return "reused";
   }
   const startPoint = await resolveStartPoint(dir, source, branchFrom);

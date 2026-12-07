@@ -216,6 +216,20 @@ describe("checkoutBranch", () => {
     expect(await readHeadBranch(slotDir)).toBe("feature/x");
   });
 
+  it("leaves an existing __slots-fetch branch alone when fetching a missing commit", async () => {
+    await cloneRepo(main, slotDir, ["develop"]);
+    git(slotDir, "checkout", "-b", "__slots-fetch", "origin/develop");
+    const work = commit(slotDir, "work.txt", "unpushed slot work");
+    git(slotDir, "checkout", "--detach");
+    git(main, "checkout", "-b", "feature/x");
+    const head = commit(main, "d.txt", "new work after the clone");
+
+    await checkoutBranch(slotDir, main, "feature/x", "develop");
+
+    expect(git(slotDir, "rev-parse", "HEAD")).toBe(head);
+    expect(git(slotDir, "rev-parse", "refs/heads/__slots-fetch")).toBe(work);
+  });
+
   it("fails clearly when branchFrom does not exist", async () => {
     await cloneRepo(main, slotDir);
     await expect(checkoutBranch(slotDir, main, "feature/x", "nope")).rejects.toThrow(

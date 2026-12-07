@@ -33,7 +33,7 @@ import {
   serviceStates,
 } from "./docker.ts";
 import { SlotsError } from "./errors.ts";
-import { isProcessAlive, locked } from "./lock.ts";
+import { isProcessAlive, locked, processStartTime } from "./lock.ts";
 import { assertPortsFree, describePorts, servicePorts } from "./ports.ts";
 import { assertNoSymlinks } from "./safefs.ts";
 import {
@@ -139,6 +139,28 @@ function cloneToWorktreeSwitches(
   return switching;
 }
 
+// A worktree made from a slot clone (or the clone itself) shares its Git data, so deleting
+// the clone would break the worktree that replaces it.
+async function assertWorktreesOutside(
+  worktrees: Map<string, string>,
+  removing: string[],
+): Promise<void> {
+  if (removing.length === 0) return;
+  for (const [name, worktree] of worktrees) {
+    const gitDirs = await Promise.all([
+      hostGitOrNull(worktree, "rev-parse", "--absolute-git-dir"),
+      hostGitOrNull(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+    ]);
+    const used = [worktree, ...gitDirs.filter((dir): dir is string => dir !== null)];
+    const clone = removing.find((dir) => used.some((entry) => isInside(dir, entry)));
+    if (clone) {
+      throw new SlotsError(
+        `--worktree ${name}: ${worktree} uses the Git data of ${clone}, which switching to a worktree deletes; make the worktree from the main checkout instead`,
+      );
+    }
+  }
+}
+
 // The files of a clone were just copied; those of a worktree are only read. Prints key names
 // and ports, never values.
 function warnShiftedPorts(
@@ -240,21 +262,17 @@ async function upUnlocked(
   const switching = cloneToWorktreeSwitches(slot, root, readState(root, slot), wanted);
   for (const name of switching) {
     const dir = path.join(root, name);
-    const problems: string[] = [];
-    const realRepo =
-      existsSync(path.join(dir, ".git")) &&
-      (await hostGitOrNull(dir, "rev-parse", "--git-dir")) !== null;
-    if (realRepo) {
-      if (await isDirty(dir)) problems.push("uncommitted changes");
-      const unpushed = await unpushedCommits(dir);
-      if (unpushed.length > 0) problems.push(`${unpushed.length} commit(s) not pushed`);
-    }
+    const problems = await deletionProblems(dir, false);
     if (problems.length > 0) {
       throw new SlotsError(
-        `[${name}] the clone has ${problems.join(" and ")}; commit and push from ${dir}, or run 'slots down ${slot}'`,
+        `[${name}] cannot remove the clone: ${problems.join("; ")}; commit and push from ${dir}, or run 'slots down ${slot}'`,
       );
     }
   }
+  await assertWorktreesOutside(
+    worktrees,
+    switching.map((name) => path.join(root, name)),
+  );
   for (const name of switching) {
     await removeClone(path.join(root, name));
     console.log(`[${name}] removed the clone; using worktree ${worktrees.get(name)}`);
@@ -338,7 +356,7 @@ async function upUnlocked(
 
     // running containers may have created a link since the first check
     assertCloneLinksSafe(slotModel, slotRepos);
-    const missing = missingBindSources(slotModel);
+    const missing = missingBindSources(slotModel, starting);
     if (missing.length > 0) {
       throw new SlotsError(
         `bind-mount sources do not exist, and Docker would create them as empty folders:\n  ${missing.join("\n  ")}`,
@@ -594,19 +612,27 @@ async function blockers(
   const names = repoFolderNames(root, repoNames, state);
   for (const name of names) {
     const dir = path.join(root, name);
-    if (!existsSync(path.join(dir, ".git"))) {
-      const problem = worktreeOf(state, name) ? null : notACloneProblem(dir);
-      if (problem) problems.push(`${name}: ${problem}`);
-      continue;
+    for (const problem of await deletionProblems(dir, Boolean(worktreeOf(state, name)))) {
+      problems.push(`${name}: ${problem}`);
     }
-    if ((await hostGitOrNull(dir, "rev-parse", "--git-dir")) === null) {
-      problems.push(`${name}: the .git data is unreadable; inspect ${dir}`);
-      continue;
-    }
-    if (await isDirty(dir)) problems.push(`${name}: uncommitted changes`);
-    const unpushed = await unpushedCommits(dir);
-    if (unpushed.length > 0) problems.push(`${name}: ${unpushed.length} commit(s) not pushed`);
   }
+  return problems;
+}
+
+// What deleting the repo folder `dir` of a slot would lose. A worktree repo's slot folder
+// holds no clone, so only a clone there counts.
+async function deletionProblems(dir: string, worktreeRepo: boolean): Promise<string[]> {
+  if (!existsSync(path.join(dir, ".git"))) {
+    const problem = worktreeRepo ? null : notACloneProblem(dir);
+    return problem ? [problem] : [];
+  }
+  if ((await hostGitOrNull(dir, "rev-parse", "--git-dir")) === null) {
+    return [`the .git data is unreadable; inspect ${dir}`];
+  }
+  const problems: string[] = [];
+  if (await isDirty(dir)) problems.push("uncommitted changes");
+  const unpushed = await unpushedCommits(dir);
+  if (unpushed.length > 0) problems.push(`${unpushed.length} commit(s) not pushed`);
   return problems;
 }
 
@@ -725,10 +751,12 @@ async function downUnlocked(context: CommandContext, slot: number, force: boolea
 }
 
 // Docker turns a missing bind-mount source into an empty folder, which almost always hides
-// a file that should have been there (a .env the checkout does not have) — fail instead
-function missingBindSources(model: ComposeModel): string[] {
+// a file that should have been there (a .env the checkout does not have), so `up` fails
+// instead. Only the services being started count (null: all of them).
+function missingBindSources(model: ComposeModel, only: Set<string> | null): string[] {
   const missing: string[] = [];
   for (const [name, service] of Object.entries(model.services)) {
+    if (only && !only.has(name)) continue;
     for (const volume of Array.isArray(service.volumes) ? service.volumes : []) {
       const bind = asObject(volume);
       if (bind?.type === "bind" && typeof bind.source === "string" && !existsSync(bind.source)) {
@@ -782,7 +810,8 @@ export async function watch(context: CommandContext, slot: number): Promise<void
   }
   const bakeOff = buildReadAllowances(model).length > 0;
   const pidFile = path.join(slotPaths.root, "watch.pid");
-  await writeFile(pidFile, String(process.pid));
+  const record: WatchRecord = { pid: process.pid, started: await processStartTime(process.pid) };
+  await writeFile(pidFile, JSON.stringify(record));
   // SIGINT/SIGTERM exit without running `finally`, so clean the pid file there too;
   // otherwise a later `down` could kill an unrelated process that reused the id
   const onSignal = () => {
@@ -802,18 +831,44 @@ export async function watch(context: CommandContext, slot: number): Promise<void
   }
 }
 
+interface WatchRecord {
+  pid: number;
+  /** processStartTime of `pid` when watch began; null when it could not be read. */
+  started: string | null;
+}
+
+function readWatchRecord(text: string): WatchRecord | null {
+  try {
+    const value = JSON.parse(text) as Partial<WatchRecord> | null;
+    if (typeof value?.pid !== "number") return null;
+    return { pid: value.pid, started: typeof value.started === "string" ? value.started : null };
+  } catch {
+    return null;
+  }
+}
+
 // Kills the process a `slots watch` recorded and its children, then drops the pid file.
+// Only a process whose pid and start time both match the record is killed: after an abrupt
+// exit the OS may have given that pid to an unrelated program.
 async function stopWatch(root: string): Promise<void> {
   const file = path.join(root, "watch.pid");
-  let pid = 0;
+  let record: WatchRecord | null = null;
   try {
-    pid = Number((await readFile(file, "utf8")).trim());
+    record = readWatchRecord(await readFile(file, "utf8"));
   } catch {
     // no pid file: nothing was watching
   }
+  const pid = record?.pid ?? 0;
   // a junk value like -1 would signal whole process groups on POSIX, and pid is never this
-  // process (a stale file could name a recycled id; at least it cannot be ourselves)
-  if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && isProcessAlive(pid)) {
+  // process
+  const alive = Number.isInteger(pid) && pid > 0 && pid !== process.pid && isProcessAlive(pid);
+  const started = alive ? await processStartTime(pid) : null;
+  if (alive && (!record?.started || started === null)) {
+    console.warn(
+      `could not verify that pid ${pid} in ${file} is a 'slots watch'; stop it yourself if it still runs`,
+    );
+  }
+  if (alive && started !== null && started === record?.started) {
     if (process.platform === "win32") {
       await capture("taskkill", ["/PID", String(pid), "/T", "/F"]).catch(() => {});
     } else {
