@@ -559,13 +559,15 @@ describe("volume seeding", () => {
 
   it("copies the main stack's volume into fresh slots and keeps existing data", async () => {
     await ok(run("docker", ["compose", "-p", mainProject, "-f", mainCompose(), "up", "-d", "db"]));
-    // pg_isready passes on the bootstrap server, which restarts and drops its socket;
-    // a real query only passes on the final server
+    // the bootstrap server answers on the socket and then restarts; it does not listen on
+    // TCP, so a query over TCP only passes on the final server
     await waitFor("main db", async () => {
       const probe = await run("docker", [
         "exec",
         `${id}_db`,
         "psql",
+        "-h",
+        "127.0.0.1",
         "-U",
         "postgres",
         "-tA",
