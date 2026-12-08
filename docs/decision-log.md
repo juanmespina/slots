@@ -148,3 +148,7 @@ slots never writes into a worktree. `env.copy` and `env.set` file writes are ski
 ## 2026-11-05: Start part of a stack
 
 `slots up <n> ... [service...]` passes the names to `docker compose up -d --build <services>`; Compose starts their `depends_on` itself. There is no `slots.yaml` setting, so one slot can run the full stack and another only the service being worked on. An unknown name fails before any clone or write, listing the services of the main compose model. The free-port check and the printed URLs cover only the named services plus their `depends_on` closure, read from the resolved model (`depends_on` is an object keyed by service name). Services left out of an earlier `up` stay as they are; `up` with other names does not stop them.
+
+## Slot-wide memory cap
+
+`memory: 2g` at the top of `slots.yaml` caps every container of a slot; `services.<name>.memory` overrides it per service. The value lands in the generated compose as `deploy.resources.limits.memory`, which `docker compose up` enforces on plain `up` without swarm mode, and it merges into an existing `deploy` block so `limits.cpus` and reservations are kept. The cap sits in slots.yaml, not the project's compose file, because a limit that fits a laptop slot should not ship in the shared file: the source compose stays untouched and each slot config chooses its own number.

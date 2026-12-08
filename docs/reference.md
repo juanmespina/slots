@@ -1,0 +1,133 @@
+﻿# Reference
+
+Detailed behavior of `slots`. Start with the [README](../README.md).
+
+## Security notes
+
+`slots` isolates the **stacks** of different tasks from each other (containers, volumes, networks, ports). It is **not a sandbox**: the services of a slot run the code in the clone on your Docker, and you work in the clone with host Git. Do not run code you do not trust in a slot.
+
+Because a service container can write into the clone it mounts, `slots` still refuses symlinks and junctions inside a clone before it reads, writes or mounts a path there (see "Links inside a clone").
+
+Containers see the `.git` of a clone or worktree read-only (`slots` adds a read-only bind mount of it on top of every mount that contains the repo root), so Git inside a container can read but not commit, and a container cannot plant Git config or hooks that host Git would run.
+
+Your original compose file is not changed. `slots` reads the resolved model from `docker compose config --format json`, rewrites it for the slot and writes a full compose file per slot.
+
+## Env files and templates
+
+For clones, `env.set` also updates matching keys in every `env.copy` file. Keys absent from those files are added only to `.env`; existing worktree files are not rewritten.
+
+Templates in `env.set` and hooks: `{slot}`, `{port:3800}` (that port in this slot), `{dir:api}` (clone folder of repo `api`; quoted for the shell in hooks). Unknown keys in the file are an error.
+
+**`slots.yaml` is trusted input.** Hooks are commands that run on your machine with your rights: through `cmd.exe` on Windows and `/bin/sh` on Linux and macOS. Only use a `slots.yaml` you wrote or reviewed.
+
+## Preparing a slot (dependencies, migrations, test data)
+
+`hooks.onUp` is the place for it: each command runs on the host, in order, after the containers are up and healthy (see below), with the slot folder as the working directory. A failing command fails `slots up`; the containers stay up. The hooks run on every `up`, so make them safe to repeat. There is no `{project}` template: the Compose project of slot N is `<name>-slot<N>`, so write it with `{slot}`.
+
+```yaml
+name: shop
+hooks:
+  onUp:
+    - docker compose -p shop-slot{slot} exec -T api pnpm db:migrate
+    - docker compose -p shop-slot{slot} exec -T api pnpm db:seed
+    - pnpm --dir {dir:web} install
+```
+
+Use `exec -T` so the command does not need a terminal. `{dir:web}` is quoted for the shell.
+
+## Waiting for services
+
+After starting the containers, `slots up` and `slots start` run `docker compose up --wait` for the services that define a `healthcheck:` in the compose file, so `onUp` and the "Slot is up" message come after those services are healthy. A service that stays unhealthy on purpose can opt out with `services.<name>.wait: false` in `slots.yaml`; it is skipped by `--wait`, and `slots` reports its current `starting` or `unhealthy` status once, without waiting for a health result. The call names only those services, with `--no-deps --no-recreate --no-build`, so it starts and rebuilds nothing and does not run a dependency job a second time. Services without a healthcheck are not waited for: Compose's `--wait` on a service that exits on purpose (a one-shot job that ends with code 0) fails with `exited (0)`, and a compose file does not say which services are jobs. A healthcheck that exists only in the image (`HEALTHCHECK` in a Dockerfile) is not in the compose model and is not waited for; declare it in the compose file. There is no timeout setting: Compose stops waiting when a healthcheck reports `unhealthy`.
+
+## Ports in env files
+
+For each `env.copy` file, `up` prints a warning for every `KEY=value` whose value puts a published port behind a host-facing address (`localhost:3000`, `127.0.0.1:5432`, `0.0.0.0:8080`, `host.docker.internal:6379`), because the slot publishes it on another port: `[api] .env: API_URL contains port 3000, which slot 2 publishes as 3200; use {port:3000} in env.set`. A port on a container-internal name or a bare value (`PORT=3000`, `postgres://u@db:5432/x`) keeps its meaning inside the slot and does not warn. Keys already in `env.set` are skipped. The warning shows the key and the port, never the value.
+
+## What `up` refuses
+
+`up` stops, before changing anything, and lists every problem, when the compose file has:
+
+- an `external` network or volume (every slot would share it),
+- `network_mode: host`, `pid: host` or `ipc: host` (ports cannot be shifted, state is shared).
+
+It prints a warning, and goes on, for a bind mount of a host path outside every repo folder (for example `/var/data:/data`): all slots share that folder. Named volumes are per slot and fine. A pinned `name:` on a volume or network needs no check: it is dropped (see below).
+
+## Command details
+
+- `slots up <n> ... [service...]`: with service names, only those services and their `depends_on` start, and only their ports are checked and printed.
+- `slots context [n]`: without `n`, the slot is the one whose worktree or clone folder contains the current folder (looked up in `~/.slots`; with `--config`, in that config's `slotsDir`). It never prints `env.set` values.
+- `slots push <n>`: a repo on a detached HEAD is skipped with a warning. Pure host Git, no Docker needed.
+- `slots stop <n>`: containers, volumes, clones and worktrees stay.
+- `slots start <n>`: does not rebuild, re-clone or run `onUp`; use `slots up` for that. It checks that the host ports of the stopped services are free first, and tells you to run `slots up` when the slot has no containers.
+
+`slots down` prints what it is about to remove before it runs the hooks: the Docker volumes of the project, the clone folders, and the worktrees it keeps. There is no prompt, so it stays scriptable.
+
+Other option: `--config <file>` (default `./slots.yaml`). `slot.json` in the slot folder records, per repo, the worktree path or the clone branch, and the path of the `slots.yaml` that `up` used; everything else comes from `docker compose ls` and the slot folders.
+
+## Slot lifecycle
+
+- `up` creates or updates a slot, `stop` and `start` pause and resume its containers, `down` removes it.
+- `up`, `down`, `stop` and `start` take a lock file, `<slotsDir>/<name>/<n>.lock`, that holds the process id of the running command. A second command on the same slot fails with `slot <n> is busy`. A lock left by a process that no longer exists is replaced. `ls`, `context` and `watch` take no lock (`watch` runs until you stop it). `watch` records its process id and start time in `<slot>/watch.pid`; `down` kills that process tree first, because a `compose watch` left behind keeps the slot folder locked on Windows. A process whose start time does not match (the OS reused the id after `watch` was killed) is left alone.
+- If `up` fails midway (for example a clone fails), `slots ls` shows the slot as `not brought up` while it has no compose file. Fix the cause and run `slots up` again: finished clones are reused. `slots down` removes the slot, including leftover `*.partial` clone folders.
+
+## Working in a slot
+
+The clone is a normal Git checkout. Open its folder (printed by `slots up` and `slots ls`) in your editor, commit there, and publish with `slots push <n>` (or `git push` there yourself). Its `origin` is the same remote as the main checkout's `origin` (or the main checkout itself when that has no `origin`). Git runs on the host, so credentials and hooks work as in any other checkout.
+
+`down` counts a commit as unpushed when it is on a local branch and no remote-tracking ref contains it. A `git push` from the clone updates its remote-tracking ref, so `down` then accepts the commit.
+
+## Telling a coding agent how to use a slot
+
+slots never writes into a worktree, so it cannot add instructions there. Add this one stable line to the `AGENTS.md` or `CLAUDE.md` of each repo:
+
+```
+Run `slots context` to see how to run and test this checkout.
+```
+
+Run from a worktree or clone folder of a slot, `slots context` finds the slot and the `slots.yaml` that `up` used (saved as `config` in `slot.json`). Slots made by an older version have no saved `config`; pass `--config <file>` or a slot number.
+
+## Worktree mode
+
+```
+slots up 1 --worktree api=../api-task --worktree web=../web-task
+slots up 2 --branch feature/x --worktree api=../api-task   # web is cloned on feature/x
+```
+
+A repo named with `--worktree` uses that existing folder directly: services build from and bind-mount it, so uncommitted and new files run immediately. The path must be the top folder of a Git checkout or worktree. `--branch` is needed only when at least one repo is cloned. Repeat `up` with the same `--worktree` values to rebuild. Switching a repo from clone to worktree removes just that repo's clone folder (after the same checks `down` uses: uncommitted or unpushed work, a non-empty folder without `.git`, unreadable Git data); the other repos of the slot are untouched. It refuses a worktree that is that clone or was made from it with `git worktree add`, since deleting the clone would delete its Git data. The other direction, or another worktree, needs `slots down <n>` first.
+
+- **What slots writes into a worktree:** only the files of `env.copy` that are missing there, copied from the main checkout and never overwritten. `env.set` writes no file there. A mounted file missing in the worktree stops `up` before Compose can create it as an empty folder.
+- **Env values:** the rendered `env.set` values go into the Compose `environment` of every service that builds from or bind-mounts a path inside that worktree. An app that reads `.env` itself (not through the container environment) does not see them; `up` warns once per such repo.
+- **Git inside containers does not work:** a worktree's `.git` file holds a host path. Git runs on the host.
+- **`slots down <n>`** never deletes a worktree, and does not check it for uncommitted or unpushed work. It refuses if a worktree is inside the slot folder. Cloned repos keep the checks and `--force`.
+- **`slots ls`** shows `worktree <path> (<branch>)` for these repos. `{dir:repo}` in hooks is the worktree path, and `slots watch` checks links in worktrees like in clones.
+
+## Links inside a clone
+
+A service container can create symlinks or junctions in a clone it mounts, and Docker on the host follows them. So:
+
+- Before `slots` reads or writes a file in a clone (`env.copy`, `env.set`, the HEAD file) it checks every part of the path and refuses a link. `.env` is replaced by renaming a new file over it, which never writes through a link. The new file keeps the old file's mode (a container user may need to read it); a file `env.set` creates is mode 0600. An `env.copy` copy keeps the source's mode, minus group/other access that the source's parent folders deny and the destination's would grant. A race between the check and the write is still possible while a container runs; the check guards against planted links, it is not a lock.
+- Before `compose up` and `slots watch`, it checks every path of the slot model that lies inside a clone (bind sources, `env_file`, watch paths, build contexts and dockerfiles, secrets, configs) and refuses a link there.
+
+## How a slot compose file is built
+
+`toSlotCompose` in `src/compose.ts` is a pure function over the resolved model:
+
+1. removes `container_name`,
+2. adds `slot * portStep` to every published port,
+3. maps every path inside a repo (build context, bind sources, `develop.watch`, `env_file`, secrets, configs) to the slot clone; a URL build context is left alone,
+4. makes `build.dockerfile` absolute (kept as is when it lives outside every repo),
+5. drops pinned `name:` from volumes and networks so the project prefix applies (`external` ones are refused before this by `up`, see above),
+6. sets `restart: "no"` on every service,
+7. fails when host ports collide across slots 0..maxSlots (taking `host_ip` into account) or pass 65535.
+
+## Limits of v1
+
+- **Services run what is in the clone.** `compose up --build` and `watch` build and run the Dockerfiles and code of the clone on your Docker.
+- Compose features that are not rewritten: fixed `ipam` subnets and `ipv4_address` can collide between slots; a bare `github.com/org/repo` build context is not recognised as a URL.
+- Every slot service gets `restart: "no"`, so a crashed service stays down until `slots up`, which re-runs the link check. `slots watch` runs the same check before it starts.
+- Slots created before this version keep their old restart policy until `slots up` runs again.
+- The link check protects new mounts. A link swapped in after a service container started can be visible to that container on Docker Desktop, which resolves bind paths when it reads them. Services run what is in the clone anyway, as the limit above says.
+
+- `volumes.copy` copies the contents of the main stack's named volumes into the slot's own volumes on `slots up`, so a database or upload store starts with the same data instead of an empty volume. A slot volume that already holds data is kept and a warning is printed. The copy is a plain file copy: seed while the source stack is stopped, or expect the database's crash recovery to run on first start. External volumes (`external: true`) are still refused, and databases outside the compose file stay shared unless `onUp`/`onDown` create and drop a copy.
+- The slot lock is a pid file, not an operating system lock: a process id reused by an unrelated program keeps a stale lock alive (delete the `.lock` file), and two commands that find the same stale lock at the same moment can both take it.
+- On Windows the generated `compose.json` cannot be restricted with a file mode; the permissions of your user profile apply.

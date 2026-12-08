@@ -1,0 +1,108 @@
+import { readFileSync } from "node:fs";
+import { link, mkdir, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import type { Config } from "./config.ts";
+import { SlotsError } from "./errors.ts";
+import { capture } from "./process.ts";
+import { assertSlot, type CommandContext } from "./state.ts";
+
+export function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists but belongs to someone else
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * An opaque start-time token for `pid`, or null when the process is gone or the time cannot be
+ * read. A pid can be reused; the pid and this token together name one process.
+ */
+export async function processStartTime(pid: number): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const out =
+      process.platform === "win32"
+        ? await capture("powershell", [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
+          ])
+        : await capture("ps", ["-o", "lstart=", "-p", String(pid)], {
+            env: { ...process.env, LC_ALL: "C" },
+          });
+    const token = out.trim();
+    return token === "" ? null : token;
+  } catch {
+    return null;
+  }
+}
+
+function lockOwner(file: string): number | null {
+  try {
+    const pid = Number(readFileSync(file, "utf8").trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Runs `command` while holding `<slotsDir>/<name>/<slot>.lock`, which holds the pid of the
+ * running command. The file lives next to the slot folder so `down` can delete the folder.
+ * A lock whose process is gone (or whose content is unreadable) is replaced.
+ * ponytail: two commands that find the same stale lock at the same moment can both take it,
+ * and a pid reused by an unrelated process keeps a stale lock alive; the fix for both is OS
+ * file locking, which Node does not have.
+ */
+export async function withSlotLock<T>(
+  config: Config,
+  slot: number,
+  command: () => Promise<T>,
+): Promise<T> {
+  const base = path.join(config.slotsDir, config.name);
+  const file = path.join(base, `${slot}.lock`);
+  const temp = `${file}.${process.pid}.tmp`;
+  await mkdir(base, { recursive: true });
+  for (;;) {
+    try {
+      // link() is atomic: the lock is never visible while still empty, so a concurrent
+      // command cannot mistake a just-created file for a stale one
+      await writeFile(temp, String(process.pid));
+      try {
+        await link(temp, file);
+      } finally {
+        await rm(temp, { force: true });
+      }
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const owner = lockOwner(file);
+      if (owner !== null && isProcessAlive(owner)) {
+        throw new SlotsError(
+          `slot ${slot} is busy: another slots command (pid ${owner}) is running on it`,
+        );
+      }
+      await rm(file, { force: true });
+    }
+  }
+  try {
+    return await command();
+  } finally {
+    // only the owner removes the lock: a displaced process must not delete someone else's
+    if (lockOwner(file) === process.pid) await rm(file, { force: true });
+  }
+}
+
+// The slot number is checked here because the lock file name is built from it.
+export function locked<Rest extends unknown[]>(
+  command: (context: CommandContext, slot: number, ...rest: Rest) => Promise<void>,
+): (context: CommandContext, slot: number, ...rest: Rest) => Promise<void> {
+  return async (context, slot, ...rest) => {
+    assertSlot(context.config, slot);
+    await withSlotLock(context.config, slot, () => command(context, slot, ...rest));
+  };
+}

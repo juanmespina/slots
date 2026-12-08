@@ -1,5 +1,5 @@
-import { constants, lstatSync } from "node:fs";
-import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstatSync, statSync } from "node:fs";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { assertNoSymlinks } from "./safefs.ts";
 
@@ -47,16 +47,31 @@ const exists = (file: string) => {
 function insideRepo(repoDir: string, relative: string): string {
   const resolved = path.resolve(repoDir, relative);
   const back = path.relative(repoDir, resolved);
-  if (back === "" || back.startsWith("..") || path.isAbsolute(back)) {
+  if (back === "" || back === ".." || back.startsWith(`..${path.sep}`) || path.isAbsolute(back)) {
     throw new EnvError(`env file '${relative}' must be a file inside the repo`);
   }
   return resolved;
+}
+
+// The permission classes (group 0o070, other 0o007) that can reach `file` through its parent
+// folders: a class without search (x) permission on any parent cannot open the file.
+function reachableClasses(file: string): number {
+  if (process.platform === "win32") return 0o077;
+  let classes = 0o077;
+  for (let dir = path.dirname(path.resolve(file)); ; dir = path.dirname(dir)) {
+    const mode = statSync(dir).mode;
+    if (!(mode & 0o001)) classes &= ~0o007;
+    if (!(mode & 0o011)) classes &= ~0o070;
+    if (path.dirname(dir) === dir) return classes;
+  }
 }
 
 /**
  * Copies gitignored files (such as `.env`) from the main checkout into the clone.
  * Files that already exist in the clone are kept, so edits made in the slot survive
  * and a repeated `up` after a failed first run fills in what is missing.
+ * A copy keeps the file's mode, minus the group/other access that the source's folders
+ * denied and the destination's folders would grant, so a secret is never more exposed.
  */
 export async function copyEnvFiles(source: string, dest: string, files: string[]): Promise<void> {
   for (const file of files) {
@@ -65,25 +80,39 @@ export async function copyEnvFiles(source: string, dest: string, files: string[]
     assertNoSymlinks(dest, to);
     if (exists(to)) continue;
     await mkdir(path.dirname(to), { recursive: true });
+    let content: Buffer;
+    let mode: number;
     try {
-      // COPYFILE_EXCL fails instead of writing through anything that appeared since the check
-      await copyFile(from, to, constants.COPYFILE_EXCL);
+      content = await readFile(from);
+      mode = statSync(from).mode & 0o777;
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "EEXIST") continue;
-      if (code === "ENOENT") throw new EnvError(`env file not found in main checkout: ${from}`);
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new EnvError(`env file not found in main checkout: ${from}`);
+      }
       throw error;
     }
+    mode &= ~(reachableClasses(to) & ~reachableClasses(from));
+    try {
+      // "wx" fails instead of writing through anything that appeared since the check
+      await writeFile(to, content, { flag: "wx", mode });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw error;
+    }
+    // the umask may have removed bits the source has
+    await chmod(to, mode);
   }
 }
 
-// a whole number: not part of a longer number, a word or a decimal
-const WHOLE_NUMBER = /(?<![\w.])\d+(?!\w)/g;
+// a port that follows a host-facing address; container-internal names (PORT=3000,
+// postgres://u@db:5432/x) keep their port, so only these warn correctly
+const HOST_PORT = /(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal):(\d+)/g;
 
 /**
- * The keys of KEY=value lines in `text` whose value holds one of `ports` as a whole number
- * (`:3000`, `=3000`, not `30001`), once per key and port. Keys in `skip` are ignored. Only
- * key names and ports are returned, never values, so callers can print them safely.
+ * The keys of KEY=value lines in `text` whose value holds one of `ports` behind a
+ * host-facing address (`localhost:3000`, `0.0.0.0:5432`), once per key and port. Keys in
+ * `skip` are ignored. Only key names and ports are returned, never values, so callers can
+ * print them safely.
  * ponytail: line-based; multi-line quoted values and `export` prefixes other than `export ` are
  * not understood.
  */
@@ -101,8 +130,8 @@ export function findPortReferences(
       .replace(/^\s*export\s+/, "")
       .trim();
     if (skip.has(key)) continue;
-    for (const [match] of line.slice(separator + 1).matchAll(WHOLE_NUMBER)) {
-      const port = Number(match);
+    for (const match of line.slice(separator + 1).matchAll(HOST_PORT)) {
+      const port = Number(match[1]);
       if (ports.has(port)) found.set(`${key}:${port}`, { key, port });
     }
   }
@@ -114,15 +143,48 @@ export async function setEnvValues(
   repoDir: string,
   values: Record<string, string>,
   context: TemplateContext,
+  copiedFiles: string[] = [],
+): Promise<void> {
+  if (Object.keys(values).length === 0) return;
+  // ./.env and .env are the same file; .env itself is always handled by the call below
+  const others = new Set(
+    copiedFiles.map((name) => path.normalize(name)).filter((name) => name !== ".env"),
+  );
+  for (const relative of others) {
+    const target = insideRepo(repoDir, relative);
+    assertNoSymlinks(repoDir, target);
+    const text = await readFile(target, "utf8");
+    const present = Object.fromEntries(
+      Object.entries(values).filter(([key]) =>
+        text.split(/\r?\n/).some((line) => keyLine(key).test(line)),
+      ),
+    );
+    await setEnvFile(repoDir, target, present, context);
+  }
+  await setEnvFile(repoDir, path.join(repoDir, ".env"), values, context);
+}
+
+// matches 'KEY=' and 'export KEY=' at the start of a line
+const keyLine = (key: string) =>
+  new RegExp(`^(export[ \\t]+)?${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}=`);
+
+async function setEnvFile(
+  repoDir: string,
+  file: string,
+  values: Record<string, string>,
+  context: TemplateContext,
 ): Promise<void> {
   const entries = Object.entries(values);
   if (entries.length === 0) return;
 
-  const file = path.join(repoDir, ".env");
   assertNoSymlinks(repoDir, file);
   let text = "";
+  // a rewrite keeps the access the file already grants (a container user may read it);
+  // a new file is private, as .env files hold secrets
+  let mode = 0o600;
   try {
     text = await readFile(file, "utf8");
+    mode = statSync(file).mode & 0o777;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
@@ -131,13 +193,27 @@ export async function setEnvValues(
   const lines = text === "" ? [] : text.replace(/(\r?\n)$/, "").split(/\r?\n/);
   for (const [key, template] of entries) {
     const line = `${key}=${renderTemplate(template, context)}`;
-    const index = lines.findIndex((existing) => existing.startsWith(`${key}=`));
-    if (index === -1) lines.push(line);
-    else lines[index] = line;
+    const index = lines.findIndex((existing) => keyLine(key).test(existing));
+    if (index === -1) {
+      lines.push(line);
+      continue;
+    }
+    lines[index] = line;
+    // a repeated key would keep its later value and win over ours, so drop the rest
+    for (let i = lines.length - 1; i > index; i--) {
+      if (lines[i] !== undefined && keyLine(key).test(lines[i] as string)) lines.splice(i, 1);
+    }
   }
   // rename replaces a link planted at `file` instead of following it; "wx" refuses an existing temp name
   const temporary = `${file}.slots-${process.pid}.tmp`;
   await rm(temporary, { force: true });
-  await writeFile(temporary, lines.join(eol) + eol, { flag: "wx" });
-  await rename(temporary, file);
+  await writeFile(temporary, lines.join(eol) + eol, { flag: "wx", mode });
+  try {
+    // the umask may have removed bits the old file had
+    await chmod(temporary, mode);
+    await rename(temporary, file);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
 }
