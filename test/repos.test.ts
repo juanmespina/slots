@@ -88,6 +88,24 @@ describe("cloneRepo", () => {
     expect(await readHeadBranch(slotDir)).toBeNull();
   });
 
+  // a real repo can hold files like 'AP:name.json' that NTFS cannot check out; the source
+  // checkout has core.protectNTFS=false and marks them skip-worktree. A clone must copy
+  // both or its checkout fails with 'invalid path'.
+  it("keeps skip-worktree paths and core.protectNTFS of the source checkout", async () => {
+    const blob = git(main, "hash-object", "-w", "--stdin");
+    git(main, "config", "core.protectNTFS", "false");
+    git(main, "update-index", "--add", "--cacheinfo", `100644,${blob},dir/AP:name.json`);
+    git(main, "commit", "-m", "ntfs-illegal path");
+    git(main, "update-index", "--skip-worktree", "--", "dir/AP:name.json");
+
+    await cloneRepo(main, slotDir);
+
+    expect(existsSync(path.join(slotDir, "a.txt"))).toBe(true);
+    expect(existsSync(path.join(slotDir, "dir", "AP:name.json"))).toBe(false);
+    expect(git(slotDir, "config", "--get", "core.protectNTFS")).toBe("false");
+    expect(git(slotDir, "status", "--porcelain")).toBe("");
+  });
+
   it("does not mirror remote branches it was not asked for", async () => {
     // remote branches that differ only by case cannot be materialized on Windows;
     // mirroring only what the slot needs avoids copying them
@@ -126,6 +144,15 @@ describe("host git in a clone a container could write to", () => {
 
     expect(existsSync(hookMarker)).toBe(false);
     expect(existsSync(monitorMarker)).toBe(false);
+  });
+});
+
+describe("cloneRepo on an empty source repo", () => {
+  it("clones a repo whose HEAD is unborn", async () => {
+    const empty = path.join(root, "empty");
+    git(root, "init", "-b", "main", empty);
+    await cloneRepo(empty, slotDir);
+    expect(existsSync(path.join(slotDir, ".git"))).toBe(true);
   });
 });
 
@@ -177,6 +204,32 @@ describe("checkoutBranch", () => {
     expect(await readHeadBranch(slotDir)).toBe("feature/remote");
   });
 
+  it("fetches the branch commit when an old clone does not have the object", async () => {
+    await cloneRepo(main, slotDir, ["develop"]);
+    git(main, "checkout", "-b", "feature/x");
+    const head = commit(main, "d.txt", "new work after the clone");
+
+    const result = await checkoutBranch(slotDir, main, "feature/x", "develop");
+
+    expect(result).toBe("reused");
+    expect(git(slotDir, "rev-parse", "HEAD")).toBe(head);
+    expect(await readHeadBranch(slotDir)).toBe("feature/x");
+  });
+
+  it("leaves an existing __slots-fetch branch alone when fetching a missing commit", async () => {
+    await cloneRepo(main, slotDir, ["develop"]);
+    git(slotDir, "checkout", "-b", "__slots-fetch", "origin/develop");
+    const work = commit(slotDir, "work.txt", "unpushed slot work");
+    git(slotDir, "checkout", "--detach");
+    git(main, "checkout", "-b", "feature/x");
+    const head = commit(main, "d.txt", "new work after the clone");
+
+    await checkoutBranch(slotDir, main, "feature/x", "develop");
+
+    expect(git(slotDir, "rev-parse", "HEAD")).toBe(head);
+    expect(git(slotDir, "rev-parse", "refs/heads/__slots-fetch")).toBe(work);
+  });
+
   it("fails clearly when branchFrom does not exist", async () => {
     await cloneRepo(main, slotDir);
     await expect(checkoutBranch(slotDir, main, "feature/x", "nope")).rejects.toThrow(
@@ -222,6 +275,14 @@ describe("unpushedCommits", () => {
     commit(slotDir, "work.txt", "slot work");
     git(slotDir, "push", "origin", "feature/x");
     expect(await unpushedCommits(slotDir)).toEqual([]);
+  });
+
+  it("counts a commit made on a detached HEAD", async () => {
+    await cloneRepo(main, slotDir, ["develop"]);
+    await checkoutBranch(slotDir, main, "feature/x", "develop");
+    git(slotDir, "checkout", "--detach", "HEAD");
+    commit(slotDir, "work.txt", "detached work");
+    expect(await unpushedCommits(slotDir)).toHaveLength(1);
   });
 });
 

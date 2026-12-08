@@ -22,10 +22,17 @@ const repoSchema = z.strictObject({
   commands: z.record(z.string(), z.string()).default({}),
 });
 
+// a docker size (512m, 2g); the value is not validated further — compose reports bad units
+const memoryLimit = z
+  .string()
+  .regex(/^\d+(\.\d+)?[kmgt]?b?$/i, "memory must look like 512m or 2g")
+  .optional();
+
 const configSchema = z.strictObject({
   name: identifier,
   compose: z.string().min(1).default("./docker-compose.yml"),
   maxSlots: z.number().int().min(1).max(99).default(3),
+  memory: memoryLimit,
   portStep: z.number().int().min(1).default(100),
   slotsDir: z.string().min(1).default("~/.slots"),
   repos: z.array(repoSchema).min(1),
@@ -34,6 +41,17 @@ const configSchema = z.strictObject({
       onUp: z.array(z.string()).default([]),
       onDown: z.array(z.string()).default([]),
     })
+    .prefault({}),
+  // wait: false skips compose's health wait for a service that stays unhealthy on purpose;
+  // memory overrides the top-level memory limit for that service
+  services: z
+    .record(
+      z.string(),
+      z.strictObject({
+        wait: z.boolean().default(true),
+        memory: memoryLimit,
+      }),
+    )
     .prefault({}),
   volumes: z
     .strictObject({
@@ -63,6 +81,8 @@ export interface Config {
   slotsDir: string;
   repos: RepoConfig[];
   hooks: { onUp: string[]; onDown: string[] };
+  memory?: string | undefined;
+  services: Record<string, { wait: boolean; memory?: string | undefined }>;
   volumes: { copy: string[] | true; from?: string };
 }
 
@@ -101,8 +121,12 @@ export function loadConfig(file: string, home: string = homedir()): Config {
   let text: string;
   try {
     text = readFileSync(absoluteFile, "utf8");
-  } catch {
-    throw new ConfigError(`config file not found: ${absoluteFile}`);
+  } catch (error) {
+    // only ENOENT means "not found"; a denied or wrong-kind path should say what it is
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new ConfigError(`config file not found: ${absoluteFile}`);
+    }
+    throw new ConfigError(`cannot read ${absoluteFile}: ${(error as Error).message}`);
   }
 
   let raw: unknown;
@@ -142,6 +166,8 @@ export function loadConfig(file: string, home: string = homedir()): Config {
     slotsDir: resolveFromConfig(data.slotsDir),
     repos,
     hooks: data.hooks,
+    memory: data.memory,
+    services: data.services,
     volumes: {
       copy: data.volumes.copy,
       ...(data.volumes.from === undefined ? {} : { from: data.volumes.from }),

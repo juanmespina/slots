@@ -453,11 +453,15 @@ describe("worktree mode", () => {
     expect(await fetchText(ports.web + 100, "new.txt")).toBe("brand new");
   });
 
-  it("writes nothing into the worktree, warns, and gives env.set to the service", async () => {
+  it("copies missing env files into the worktree and gives env.set to the service", async () => {
+    // both files are gitignored, so they do not dirty the worktree's status
     expect(git(worktree(), "status", "--short")).toBe(
       ["M site/index.html", "?? site/new.txt"].join("\n"),
     );
-    expect(existsSync(path.join(worktree(), ".env"))).toBe(false);
+    expect(readFileSync(path.join(worktree(), ".env"), "utf8")).toContain(
+      `WEB_URL=http://localhost:${ports.web}`,
+    );
+    expect(existsSync(path.join(worktree(), "config", "app.env"))).toBe(true);
 
     const [name] = containers(1, "web");
     const value = await ok(run("docker", ["exec", name as string, "printenv", "SLOT_PORT"]));
@@ -472,7 +476,6 @@ describe("worktree mode", () => {
       `web=${worktree()}`,
     );
     expect(again.stderr).toContain("apps that read .env themselves will not see them");
-    expect(again.stderr).toContain(`cp "${path.join(main, "web", ".env")}"`);
   });
 
   it("lists the worktree and refuses to switch the repo to a clone", async () => {
@@ -546,16 +549,31 @@ describe("up with a service name", () => {
 describe("volume seeding", () => {
   const mainCompose = () => path.join(main, "docker-compose.yml");
   const seedFile = () => path.join(main, "slots-seed.yaml");
+  // a real project named "main" could live on a developer machine; never collide with it
+  const mainProject = `${id}-main`;
 
   afterEach(async () => {
     for (const slot of [1, 2]) await slots("down", String(slot), "--force");
-    await run("docker", ["compose", "-p", "main", "-f", mainCompose(), "down", "-v"]);
+    await run("docker", ["compose", "-p", mainProject, "-f", mainCompose(), "down", "-v"]);
   });
 
   it("copies the main stack's volume into fresh slots and keeps existing data", async () => {
-    await ok(run("docker", ["compose", "-p", "main", "-f", mainCompose(), "up", "-d", "db"]));
+    await ok(run("docker", ["compose", "-p", mainProject, "-f", mainCompose(), "up", "-d", "db"]));
+    // the bootstrap server answers on the socket and then restarts; it does not listen on
+    // TCP, so a query over TCP only passes on the final server
     await waitFor("main db", async () => {
-      const probe = await run("docker", ["exec", `${id}_db`, "pg_isready", "-U", "postgres"]);
+      const probe = await run("docker", [
+        "exec",
+        `${id}_db`,
+        "psql",
+        "-h",
+        "127.0.0.1",
+        "-U",
+        "postgres",
+        "-tA",
+        "-c",
+        "select 1",
+      ]);
       return probe.code === 0;
     });
     await ok(
@@ -570,11 +588,11 @@ describe("volume seeding", () => {
       ]),
     );
     // a stopped source gives a clean copy instead of a crash-recovery image
-    await ok(run("docker", ["compose", "-p", "main", "-f", mainCompose(), "stop", "db"]));
+    await ok(run("docker", ["compose", "-p", mainProject, "-f", mainCompose(), "stop", "db"]));
 
-    // slot 1 seeds with the default source (the compose project name, 'main' here)
+    // slot 1 seeds with an explicit source project matching the stack that is running
     const base = readFileSync(configFile, "utf8");
-    writeFileSync(seedFile(), `${base}\nvolumes: { copy: [db_data] }\n`);
+    writeFileSync(seedFile(), `${base}\nvolumes: { copy: [db_data], from: ${mainProject} }\n`);
     const one = await run("node", [
       cli,
       "up",
@@ -585,12 +603,12 @@ describe("volume seeding", () => {
       seedFile(),
     ]);
     expect(one.code, describeResult(one)).toBe(0);
-    expect(one.stdout).toContain("db_data: copied main_db_data");
+    expect(one.stdout).toContain(`db_data: copied ${mainProject}_db_data`);
     await waitForPostgres(1);
     expect(await psql(1, "select v from t")).toBe("main");
 
-    // slot 2 seeds with an explicit 'volumes.from'
-    writeFileSync(seedFile(), `${base}\nvolumes: { copy: true, from: main }\n`);
+    // slot 2 seeds with copy:true (every named volume)
+    writeFileSync(seedFile(), `${base}\nvolumes: { copy: true, from: ${mainProject} }\n`);
     const two = await run("node", [
       cli,
       "up",
@@ -646,9 +664,9 @@ describe("stop and start", () => {
     expect(await fetchText(ports.web + 100)).toContain("main");
 
     const down = await ok(slots("down", "1"));
-    expect(down).toContain(`volumes deleted: ${volumeNames.join(", ")}`);
+    expect(down).toContain(`volumes to delete: ${volumeNames.join(", ")}`);
     expect(down).toContain(
-      `clone folders deleted: ${path.join(slotsDir, id, "1", "web")}, ${path.join(slotsDir, id, "1", "api")}`,
+      `clone folders to delete: ${path.join(slotsDir, id, "1", "web")}, ${path.join(slotsDir, id, "1", "api")}`,
     );
     expect(down).toContain("worktrees kept: none");
     expect(volumes(1)).toEqual([]);
