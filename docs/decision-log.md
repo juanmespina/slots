@@ -24,6 +24,13 @@ A worktree's `.git` file holds a host path, which breaks git inside a Linux cont
 
 `.env` files are copied only into a fresh clone so edits made inside the slot survive a second `up`. `set` is deterministic, so it is applied every time and a changed config takes effect. `set` writes to `<repo>/.env`.
 
+## 2026-12-08: Devin Review follow-ups on env writes, ports and watch.pid
+
+- An `env.copy` write goes to an exclusive temp file in the destination folder and is published by `link`, which is atomic and never clobbers: a failed copy (a full disk, a killed `up`) leaves no truncated file that a retry would keep. Both `env.copy` and `env.set` apply the mode through the open file handle, not a `chmod` on the path.
+- The mode clamp compares folder groups, not just bits: group reach through a path is the set of gids whose members can traverse it (a folder without other-x lets in only its own group), plus the file's own gid. The copy keeps group bits only when the destination's set covers the source's, so a copy never reaches a group the source's folders did not let in.
+- `published: "0"` asks Docker for a free host port, and `up`, `ls` and `context` print the port Docker assigned (from `compose ps` `Publishers`) instead of `localhost:0`; a port with no running binding is reported as not assigned.
+- `slots watch` records its pid in `<slot>.watch.pid` next to the slot folder, not inside it, so `down` deleting the folder cannot drop the record of a watcher it could not stop. A live process whose start time cannot be verified keeps the record and is only warned about. On Linux the start-time token comes from `/proc/<pid>/stat` (field 22), which works under BusyBox `ps`; `ps` stays the fallback there and the only source on macOS.
+
 ## The ssh config is edited between marker lines, under a lock
 
 Other hosts are never rewritten. The original file is copied to `config.bak` once. Two `slots up` for different slots edit the same file, so the edit takes a `mkdir`-based lock (works on every platform).
@@ -99,7 +106,7 @@ The workspace user takes the host's uid and gid through build args (default 1000
 
 ## Host file operations refuse links inside a clone
 
-The workspace can create symlinks (and junctions on Windows) anywhere in a clone. `env.copy`, `env.set` and the `.git/HEAD` read would follow them to files outside the slot. `assertNoSymlinks` lstat-checks every part of the path below the clone root before any host read or write. Writes do not depend on the check alone: the copy uses `COPYFILE_EXCL`, and `.env` is written to a temp file with `wx` and renamed over the target, which replaces a link instead of following it. What remains is a race between the check and the open of an intermediate folder while a container runs. Closing it would need `openat`-style calls that Node does not offer. Test: a linked folder or a linked `.env` makes `up` fail and the outside file stays unchanged (the file-link case is skipped on Windows, where creating file links needs a privilege; a junction covers the folder case there, and Linux CI covers both).
+The workspace can create symlinks (and junctions on Windows) anywhere in a clone. `env.copy`, `env.set` and the `.git/HEAD` read would follow them to files outside the slot. `assertNoSymlinks` lstat-checks every part of the path below the clone root before any host read or write. Writes do not depend on the check alone: both `env.copy` and `env.set` write to a temp file opened with `wx` and `chmod` through the open handle (a path-based `chmod` could hit a file swapped in between write and chmod); the copy is then published by hard link and `.env` by rename, so a planted link at the target is never followed. What remains is a race between the check and the open of an intermediate folder while a container runs. Closing it would need `openat`-style calls that Node does not offer. Test: a linked folder or a linked `.env` makes `up` fail and the outside file stays unchanged (the file-link case is skipped on Windows, where creating file links needs a privilege; a junction covers the folder case there, and Linux CI covers both).
 
 ## Links in paths that Docker mounts
 
