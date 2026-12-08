@@ -7,6 +7,7 @@ import {
   buildReadAllowances,
   clonePaths,
   findSharedResources,
+  isEphemeralPort,
   publishedPorts,
   toSlotCompose,
   type ComposeModel,
@@ -28,13 +29,20 @@ import {
 import {
   BAKE_ENTITLEMENTS_OFF,
   compose,
+  containerPorts,
   mainComposeModel,
   readSlotModel,
   serviceStates,
 } from "./docker.ts";
 import { SlotsError } from "./errors.ts";
 import { isProcessAlive, locked, processStartTime } from "./lock.ts";
-import { assertPortsFree, describePorts, servicePorts } from "./ports.ts";
+import {
+  assertPortsFree,
+  assignedPort,
+  describePorts,
+  hasEphemeralPorts,
+  servicePorts,
+} from "./ports.ts";
 import { assertNoSymlinks } from "./safefs.ts";
 import {
   assertSlot,
@@ -379,7 +387,8 @@ async function upUnlocked(
       console.log(`\nslot ${slot} did not come up. Its folders and ports:`);
       for (const [name, dir] of Object.entries(slotPaths.repoDirs))
         console.log(`  ${name}: ${dir}`);
-      for (const line of describePorts(slotModel, starting)) console.log(`  ${line}`);
+      const assigned = await assignedPorts(slotPaths.project, slotModel, starting);
+      for (const line of describePorts(slotModel, starting, assigned)) console.log(`  ${line}`);
       throw error;
     }
 
@@ -389,7 +398,8 @@ async function upUnlocked(
 
     console.log(`\nSlot ${slot} is up. Work in these folders and push with git:`);
     for (const [name, dir] of Object.entries(slotPaths.repoDirs)) console.log(`  ${name}: ${dir}`);
-    for (const line of describePorts(slotModel, starting)) console.log(`  ${line}`);
+    const assigned = await assignedPorts(slotPaths.project, slotModel, starting);
+    for (const line of describePorts(slotModel, starting, assigned)) console.log(`  ${line}`);
   } catch (error) {
     // a clone left on the source's detached HEAD looks like --branch was ignored; say so
     for (const repo of cloned) {
@@ -767,6 +777,18 @@ function missingBindSources(model: ComposeModel, only: Set<string> | null): stri
   return missing;
 }
 
+// The host ports Docker actually assigned, for printing ephemeral (`published: "0"`)
+// ports. Empty when nothing is ephemeral or when the query fails — a failing `up`
+// must still print what it can.
+async function assignedPorts(
+  project: string,
+  model: ComposeModel,
+  only: Set<string> | null,
+): Promise<Map<string, Map<string, number>>> {
+  if (!hasEphemeralPorts(model, only)) return new Map();
+  return containerPorts(project).catch(() => new Map<string, Map<string, number>>());
+}
+
 // docker follows links on the host, and service containers can create them inside a clone
 function assertCloneLinksSafe(model: ComposeModel, repos: SlotRepo[]): void {
   for (const entry of clonePaths(model, repos)) assertNoSymlinks(entry.root, entry.path);
@@ -1023,7 +1045,8 @@ export async function ls(context: CommandContext): Promise<void> {
         const model = JSON.parse(await readFile(slotPaths.composeFile, "utf8")) as ComposeModel;
         // services that never had a container keep their port hidden: it was never bound
         const created = new Set((await serviceStates(slotPaths.project)).keys());
-        for (const line of describePorts(model, created)) console.log(`  ${line}`);
+        const assigned = await assignedPorts(slotPaths.project, model, created);
+        for (const line of describePorts(model, created, assigned)) console.log(`  ${line}`);
       } catch {
         console.log(`  (could not read ${slotPaths.composeFile})`);
       }
@@ -1133,13 +1156,20 @@ export async function showContext(config: Config, slot: number): Promise<void> {
   }
 
   const states = await serviceStates(slotPaths.project);
+  const assigned = await assignedPorts(slotPaths.project, model, null);
   console.log("services:");
   for (const [name, service] of Object.entries(model.services)) {
     const state = states.get(name);
     console.log(`  ${name}: ${state ?? "not created"}`);
     if (!state) continue;
     for (const port of servicePorts(service)) {
-      const host = port.published ? `localhost:${String(port.published)}` : "not published";
+      let host = "not published";
+      if (port.published) {
+        const bound = isEphemeralPort(port.published)
+          ? assignedPort(assigned, name, port)
+          : Number(port.published);
+        host = bound === undefined ? "not assigned yet" : `localhost:${bound}`;
+      }
       console.log(`    host ${host}, other containers ${name}:${String(port.target)}`);
     }
   }

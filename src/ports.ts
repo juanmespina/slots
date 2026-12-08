@@ -66,14 +66,53 @@ export function servicePorts(service: ComposeModel["services"][string]): Record<
   return Array.isArray(service.ports) ? (service.ports as Record<string, unknown>[]) : [];
 }
 
-export function describePorts(model: ComposeModel, only: Set<string> | null = null): string[] {
+/** True when a listed service asks Docker to pick a host port (`published: "0"`). */
+export function hasEphemeralPorts(model: ComposeModel, only: Set<string> | null = null): boolean {
+  return Object.entries(model.services).some(
+    ([name, service]) =>
+      (!only || only.has(name)) &&
+      servicePorts(service).some((port) => isEphemeralPort(port.published)),
+  );
+}
+
+// The key `containerPorts` uses for a published binding.
+const bindingKey = (port: Record<string, unknown>) =>
+  `${typeof port.protocol === "string" ? port.protocol : "tcp"}/${String(port.target)}`;
+
+/** The host port Docker assigned to an ephemeral model port, or undefined when not running. */
+export function assignedPort(
+  assigned: ReadonlyMap<string, ReadonlyMap<string, number>>,
+  service: string,
+  port: Record<string, unknown>,
+): number | undefined {
+  return assigned.get(service)?.get(bindingKey(port));
+}
+
+/**
+ * One line per published port. An ephemeral port (`published: "0"`) shows the host port
+ * Docker assigned (read from the running containers in `assigned`), or that none is
+ * assigned yet — never `localhost:0`.
+ */
+export function describePorts(
+  model: ComposeModel,
+  only: Set<string> | null = null,
+  assigned: Map<string, Map<string, number>> = new Map(),
+): string[] {
   const lines: string[] = [];
   for (const [name, service] of Object.entries(model.services)) {
     if (only && !only.has(name)) continue;
     for (const port of servicePorts(service)) {
-      if (port.published) {
-        lines.push(`${name}: http://localhost:${String(port.published)} -> ${String(port.target)}`);
+      if (!port.published) continue;
+      if (isEphemeralPort(port.published)) {
+        const host = assignedPort(assigned, name, port);
+        lines.push(
+          host === undefined
+            ? `${name}: port ${String(port.target)} waits for a host port (Docker assigns one when the container runs)`
+            : `${name}: http://localhost:${host} -> ${String(port.target)}`,
+        );
+        continue;
       }
+      lines.push(`${name}: http://localhost:${String(port.published)} -> ${String(port.target)}`);
     }
   }
   return lines;

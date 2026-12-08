@@ -199,6 +199,8 @@ beforeAll(async () => {
   let compose = readFileSync(path.join(demo, "docker-compose.yml"), "utf8");
   compose = replaceAll(compose, "demo_", `${id}_`);
   compose = replaceAll(compose, '"8080:80"', `"${ports.web}:80"`);
+  // an ephemeral published port: Docker picks the host port, `slots` must print it
+  compose = replaceAll(compose, `"${ports.web}:80"`, `"${ports.web}:80"\n      - "0:8080"`);
   compose = replaceAll(compose, '"5433:5432"', `"${ports.db}:5432"`);
   // `up` must return only after this check passes
   compose = replaceAll(
@@ -271,6 +273,12 @@ describe("two slots at once", () => {
       `[web] .env: WEB_URL contains port ${ports.web}, which slot 2 publishes as ${ports.web + 200}; use {port:${ports.web}} in env.set`,
     );
     expect(second.stderr).not.toContain("localhost:");
+
+    // the ephemeral published port shows the host port Docker assigned, never localhost:0
+    for (const result of [first, second]) {
+      expect(result.stdout).toMatch(/web: http:\/\/localhost:\d+ -> 8080/);
+      expect(result.stdout).not.toContain("localhost:0");
+    }
   });
 
   it("publishes every service on the slot's own port", async () => {
@@ -347,6 +355,9 @@ describe("two slots at once", () => {
     expect(out).toContain("slot 2");
     expect(out).toContain(`web: feature/one  ${path.join(slotsDir, id, "1", "web")}`);
     expect(out).toContain(`api: feature/two  ${path.join(slotsDir, id, "2", "api")}`);
+    // ls resolves the ephemeral published port to the one Docker assigned
+    expect(out).toMatch(/web: http:\/\/localhost:\d+ -> 8080/);
+    expect(out).not.toContain("localhost:0");
   });
 });
 
@@ -493,6 +504,8 @@ describe("worktree mode", () => {
 
     expect(out).toContain(`slot 1 (${id})`);
     expect(out).toContain(`localhost:${ports.web + 100}`);
+    expect(out).toMatch(/host localhost:\d+, other containers web:8080/);
+    expect(out).not.toContain("localhost:0");
     expect(out).toMatch(/web: running/);
     const state = JSON.parse(readFileSync(path.join(slotsDir, id, "1", "slot.json"), "utf8"));
     expect(state.config).toBe(configFile);
