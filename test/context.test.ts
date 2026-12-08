@@ -14,7 +14,11 @@ vi.mock("../src/process.ts", async (importOriginal) => {
     ...original,
     capture: (command: string, args: string[], options?: object) =>
       command === "docker"
-        ? Promise.resolve(dockerPs)
+        ? args[0] === "version"
+          ? Promise.resolve("27.0.0")
+          : args[0] === "compose" && args[1] === "version"
+            ? Promise.resolve("2.29.1")
+            : Promise.resolve(dockerPs)
         : original.capture(command, args, options as never),
   };
 });

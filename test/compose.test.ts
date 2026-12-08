@@ -1,3 +1,4 @@
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   ComposeError,
@@ -128,6 +129,54 @@ describe("toSlotCompose", () => {
     expect(service(result, "db").ports[0]).toMatchObject({ target: 5432, published: "5632" });
   });
 
+  it("caps every service's memory, with a per-service override winning", () => {
+    const model: ComposeModel = {
+      services: {
+        api: { deploy: { resources: { limits: { cpus: "1.0" }, reservations: { cpus: "0.5" } } } },
+        db: {},
+      },
+    };
+    const result = toSlotCompose(
+      model,
+      options({ repos: [], memory: "2g", serviceMemory: { api: "4g" } }),
+    );
+    expect(service(result, "api").deploy).toEqual({
+      resources: { limits: { cpus: "1.0", memory: "4g" }, reservations: { cpus: "0.5" } },
+    });
+    expect(service(result, "db").deploy).toEqual({ resources: { limits: { memory: "2g" } } });
+  });
+
+  it("drops a mem_limit that would conflict with the slot's memory cap", () => {
+    const model: ComposeModel = { services: { api: { mem_limit: "268435456" } } };
+    const result = toSlotCompose(model, options({ repos: [], memory: "2g" }));
+    expect(service(result, "api")).not.toHaveProperty("mem_limit");
+    expect(service(result, "api").deploy).toEqual({ resources: { limits: { memory: "2g" } } });
+  });
+
+  it("keeps mem_limit when no memory cap is configured", () => {
+    const model: ComposeModel = { services: { api: { mem_limit: "268435456" } } };
+    expect(service(toSlotCompose(model, options({ repos: [] })), "api").mem_limit).toBe(
+      "268435456",
+    );
+  });
+
+  it.each(["0", "00", 0])("leaves an ephemeral published port %j for Docker to pick", (zero) => {
+    const model: ComposeModel = {
+      services: {
+        a: { ports: [{ target: 80, published: zero }] },
+        b: { ports: [{ target: 81, published: zero }] },
+      },
+    };
+    const result = toSlotCompose(model, options({ repos: [] }));
+    expect(service(result, "a").ports).toEqual([{ target: 80, published: zero }]);
+    expect(service(result, "b").ports).toEqual([{ target: 81, published: zero }]);
+  });
+
+  it("leaves services untouched when no memory limit is configured", () => {
+    const model: ComposeModel = { services: { api: { image: "x" } } };
+    expect(service(toSlotCompose(model, options({ repos: [] })), "api").deploy).toBeUndefined();
+  });
+
   it("leaves container-only ports without a published port alone", () => {
     const model: ComposeModel = {
       services: { db: { ports: [{ target: 5432, protocol: "tcp" }] } },
@@ -168,11 +217,10 @@ describe("toSlotCompose", () => {
     expect(() => toSlotCompose(model, options())).toThrow(/external volume 'shared'/);
   });
 
-  it("keeps external networks untouched", () => {
+  it("fails on external networks because they would be shared", () => {
     const model = structuredClone(fixture);
     model.networks = { corp: { name: "corp", external: true } };
-    const result = toSlotCompose(model, options());
-    expect(result.networks?.corp).toEqual({ name: "corp", external: true });
+    expect(() => toSlotCompose(model, options())).toThrow(/external network 'corp'/);
   });
 
   it("points build context, bind sources and watch paths at the slot copy", () => {
@@ -209,20 +257,52 @@ describe("toSlotCompose", () => {
     ]);
   });
 
-  it("resolves a dockerfile outside every repo to its original absolute path", () => {
+  // compose watch joins '<context>/<dockerfile>.dockerignore', so the dockerfile stays
+  // relative to the build context; a mixed-flavor pair keeps its absolute dockerfile
+  it("keeps a dockerfile outside every repo reachable from the build context", () => {
     const result = toSlotCompose(fixture, options());
-    expect(service(result, "api").build.dockerfile).toBe(
-      win(sourceRoot, "docker", "dev", "Dockerfile.api"),
+    const build = service(result, "api").build;
+    expect(build.dockerfile).toBe(win(sourceRoot, "docker", "dev", "Dockerfile.api"));
+  });
+
+  it("relativizes a dockerfile to its build context when flavors match", () => {
+    const model: ComposeModel = {
+      services: {
+        api: {
+          build: { context: "/slots/2/api", dockerfile: "/srv/main/docker/Dockerfile.api" },
+        },
+      },
+    };
+    const result = toSlotCompose(model, options({ repos: [] }));
+    const build = service(result, "api").build;
+    expect(build.dockerfile).toBe("../../../srv/main/docker/Dockerfile.api");
+    expect(path.posix.resolve(build.context, build.dockerfile)).toBe(
+      "/srv/main/docker/Dockerfile.api",
     );
+  });
+
+  // win32.relative across drives returns the target unchanged, so the dockerfile
+  // stays absolute; compose watch cannot handle it, which is a documented limit
+  it("keeps a dockerfile absolute when it sits on a different Windows drive", () => {
+    const model: ComposeModel = {
+      services: {
+        api: {
+          build: {
+            context: win("C:", "slots", "2", "api"),
+            dockerfile: win("D:", "docker", "Dockerfile"),
+          },
+        },
+      },
+    };
+    const result = toSlotCompose(model, options({ repos: [] }));
+    expect(service(result, "api").build.dockerfile).toBe(win("D:", "docker", "Dockerfile"));
   });
 
   it("maps a dockerfile that lives inside a repo to the copy", () => {
     const model = structuredClone(fixture);
     service(model, "api").build.dockerfile = "docker/Dockerfile";
     const result = toSlotCompose(model, options());
-    expect(service(result, "api").build.dockerfile).toBe(
-      "/home/dev/.slots/demo/2/api/docker/Dockerfile",
-    );
+    expect(service(result, "api").build.dockerfile).toBe("docker/Dockerfile");
   });
 
   it("does not map paths of a repo whose name only shares a prefix", () => {
@@ -301,7 +381,7 @@ describe("toSlotCompose", () => {
     );
     expect(service(result, "web").build).toEqual({
       context: "/slots/2/api",
-      dockerfile: "/srv/main/docker/Dockerfile",
+      dockerfile: "../../../srv/main/docker/Dockerfile",
     });
   });
 
@@ -408,6 +488,21 @@ describe("clonePaths", () => {
       "/slots/api/sub",
     ]);
   });
+
+  it("resolves a relative dockerfile against its build context for link checks", () => {
+    const model: ComposeModel = {
+      services: {
+        a: { build: { context: "/slots/api/app", dockerfile: "../docker/Dockerfile" } },
+      },
+    };
+    const found = clonePaths(model, [
+      { name: "api", sourcePath: "/m/api", slotPath: "/slots/api" },
+    ]);
+    expect(found.map((entry) => entry.path).sort()).toEqual([
+      "/slots/api/app",
+      "/slots/api/docker/Dockerfile",
+    ]);
+  });
 });
 
 describe("toSlotCompose with worktree environment", () => {
@@ -466,7 +561,7 @@ describe("findSharedResources", () => {
     ["ipc", withService({ ipc: "host" })],
   ])("rejects %s: host", (key, model) => {
     expect(findSharedResources(model, sources).errors).toEqual([
-      `service 'app': ${key}: host is not isolated (ports cannot be shifted)`,
+      `service 'app': ${key}: host is not isolated between slots`,
     ]);
   });
 
@@ -573,6 +668,41 @@ describe("read-only .git", () => {
     ]);
   });
 
+  it("nests the target when the filesystem root is mounted", () => {
+    const model = withMounts([{ type: "bind", source: "/", target: "/host" }]);
+    expect(mounts(toSlotCompose(model, gitOptions()))).toEqual([
+      { type: "bind", source: "/", target: "/host" },
+      gitMount("worker", "/host/home/dev/.slots/demo/2/worker/.git"),
+    ]);
+  });
+
+  it("marks a .git mount read-only whatever its casing on Windows", () => {
+    const model = withMounts([
+      { type: "bind", source: win("C:", "slots", "2", "worker", ".GIT"), target: "/git" },
+    ]);
+    const result = toSlotCompose(
+      model,
+      options({
+        repos: [
+          {
+            name: "worker",
+            sourcePath: win("C:", "src", "demo", "demo-worker"),
+            slotPath: win("C:", "slots", "2", "worker"),
+            hasGit: true,
+          },
+        ],
+      }),
+    );
+    expect(mounts(result)).toEqual([
+      {
+        type: "bind",
+        source: win("C:", "slots", "2", "worker", ".GIT"),
+        target: "/git",
+        read_only: true,
+      },
+    ]);
+  });
+
   it("adds nothing for a subfolder of the repo", () => {
     const model = withMounts([
       { type: "bind", source: win(sourceRoot, repoNames.worker, "app"), target: "/app" },
@@ -634,5 +764,15 @@ describe("buildReadAllowances", () => {
       },
     };
     expect(buildReadAllowances(model)).toEqual([]);
+  });
+
+  // the generated model writes external dockerfiles relative to the context
+  it("detects an external dockerfile written relative to the context", () => {
+    const model: ComposeModel = {
+      services: {
+        api: { build: { context: "/srv/app/api", dockerfile: "../docker/Dockerfile" } },
+      },
+    };
+    expect(buildReadAllowances(model)).toEqual(["/srv/app/docker"]);
   });
 });

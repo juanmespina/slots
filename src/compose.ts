@@ -32,6 +32,9 @@ export interface SlotComposeOptions {
   maxSlots: number;
   portStep: number;
   repos: SlotRepo[];
+  /** Memory cap for every service (docker size like "2g"); per-service values win. */
+  memory?: string | undefined;
+  serviceMemory?: Record<string, string>;
 }
 
 export class ComposeError extends Error {
@@ -63,8 +66,10 @@ function relativeInside(parent: string, child: string): string[] | null {
   const parentKey = comparable(parent, flavor);
   const childKey = comparable(child, flavor);
   if (childKey === parentKey) return [];
-  if (!childKey.startsWith(parentKey + flavor.sep)) return null;
-  const rest = flavor.normalize(child).slice(parentKey.length + 1);
+  // a parent that already ends in a separator ("/", "C:\") must not get a second one
+  const prefix = parentKey.endsWith(flavor.sep) ? parentKey : parentKey + flavor.sep;
+  if (!childKey.startsWith(prefix)) return null;
+  const rest = flavor.normalize(child).slice(prefix.length);
   return rest.split(/[\\/]+/).filter(Boolean);
 }
 
@@ -86,7 +91,7 @@ function mapPath(p: string, repos: SlotRepo[]): string {
   return flavorOf(best.repo.slotPath).join(best.repo.slotPath, ...best.rest);
 }
 
-function asObject(value: unknown): Json | null {
+export function asObject(value: unknown): Json | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : null;
 }
 
@@ -119,6 +124,17 @@ function mapBuild(service: Json, repos: SlotRepo[]): void {
     build.dockerfile = mapPath(absolute, repos);
   }
   if (originalContext) build.context = mapPath(originalContext, repos);
+  // compose watch resolves '<context>/<dockerfile>.dockerignore' and only works with a
+  // relative dockerfile; absolute paths make it concatenate two host paths
+  if (
+    typeof build.dockerfile === "string" &&
+    typeof build.context === "string" &&
+    isAbsolute(build.context) &&
+    isAbsolute(build.dockerfile) &&
+    flavorOf(build.context) === flavorOf(build.dockerfile)
+  ) {
+    build.dockerfile = flavorOf(build.context).relative(build.context, build.dockerfile);
+  }
 
   const extra = asObject(build.additional_contexts);
   if (extra) {
@@ -137,7 +153,13 @@ function readOnlyGitMounts(bind: Json, repos: SlotRepo[]): Json[] {
   for (const repo of repos) {
     if (!repo.hasGit) continue;
     const inside = relativeInside(repo.slotPath, source);
-    if (inside?.[0] === ".git") {
+    // .git casing matters on a case-insensitive filesystem: C:\repo\.GIT is the same folder
+    const isGit =
+      inside?.[0] !== undefined &&
+      (flavorOf(repo.slotPath) === path.win32
+        ? inside[0].toLowerCase() === ".git"
+        : inside[0] === ".git");
+    if (isGit) {
       bind.read_only = true;
       continue;
     }
@@ -160,12 +182,18 @@ function readOnlyGitMounts(bind: Json, repos: SlotRepo[]): Json[] {
 
 function mapVolumes(service: Json, repos: SlotRepo[]): void {
   if (!Array.isArray(service.volumes)) return;
+  const targets = new Set(
+    service.volumes.map((volume) => asObject(volume)?.target).filter((t) => typeof t === "string"),
+  );
   const extra: Json[] = [];
   for (const volume of service.volumes) {
     const object = asObject(volume);
     if (object?.type === "bind" && typeof object.source === "string") {
       object.source = mapPath(object.source, repos);
-      extra.push(...readOnlyGitMounts(object, repos));
+      // skip an overlay the service already declares at the same container path
+      for (const mount of readOnlyGitMounts(object, repos)) {
+        if (!targets.has(mount.target as string)) extra.push(mount);
+      }
     }
   }
   service.volumes.push(...extra);
@@ -192,7 +220,18 @@ function addRepoEnvironment(service: Json, repos: SlotRepo[]): void {
   const used = new Set(paths.flatMap((p) => (p === null ? [] : [findRepo(p, repos)?.repo])));
   for (const repo of used) {
     if (!repo?.environment || Object.keys(repo.environment).length === 0) continue;
-    service.environment = { ...asObject(service.environment), ...repo.environment };
+    // environment may be a mapping or a list of KEY=value entries; keep the existing form
+    if (Array.isArray(service.environment)) {
+      const keys = new Set(Object.keys(repo.environment));
+      service.environment = [
+        ...(service.environment as unknown[]).filter(
+          (entry) => !keys.has(String(entry).split("=")[0] ?? ""),
+        ),
+        ...Object.entries(repo.environment).map(([key, value]) => `${key}=${value}`),
+      ];
+    } else {
+      service.environment = { ...asObject(service.environment), ...repo.environment };
+    }
   }
 }
 
@@ -203,6 +242,11 @@ export interface PublishedPort {
   hostIp: string | null;
 }
 
+/** A published port of 0 (in any spelling, like "00") asks Docker for an ephemeral host port. */
+export function isEphemeralPort(published: unknown): boolean {
+  return /^0+$/.test(String(published));
+}
+
 export function publishedPorts(model: ComposeModel): PublishedPort[] {
   const found: PublishedPort[] = [];
   for (const [service, definition] of Object.entries(model.services)) {
@@ -211,6 +255,8 @@ export function publishedPorts(model: ComposeModel): PublishedPort[] {
       const port = asObject(entry);
       const published = port?.published;
       if (published === undefined || published === null || published === "") continue;
+      // nothing to shift or collide on
+      if (isEphemeralPort(published)) continue;
       if (!/^\d+$/.test(String(published))) {
         throw new ComposeError(
           `service '${service}': unsupported published port '${String(published)}' (port ranges are not supported)`,
@@ -274,12 +320,9 @@ function stripSharedNames(
   for (const [key, definition] of Object.entries(section)) {
     if (!definition) continue;
     if (definition.external) {
-      if (kind === "volume") {
-        throw new ComposeError(
-          `external volume '${key}' would be shared between slots and the main stack`,
-        );
-      }
-      continue;
+      throw new ComposeError(
+        `external ${kind} '${key}' would be shared between slots and the main stack`,
+      );
     }
     delete definition.name;
   }
@@ -305,13 +348,31 @@ export function toSlotCompose(model: ComposeModel, options: SlotComposeOptions):
   result.name = options.projectName;
   const offset = options.slot * options.portStep;
 
-  for (const service of Object.values(result.services)) {
+  for (const [name, service] of Object.entries(result.services)) {
     delete service.container_name;
+    const memory = options.serviceMemory?.[name] ?? options.memory;
+    if (memory !== undefined) {
+      const deploy = asObject(service.deploy) ?? {};
+      const resources = asObject(deploy.resources) ?? {};
+      const limits = asObject(resources.limits) ?? {};
+      limits.memory = memory;
+      // Compose rejects a mem_limit that differs from deploy.resources.limits.memory
+      delete service.mem_limit;
+      resources.limits = limits;
+      deploy.resources = resources;
+      service.deploy = deploy;
+    }
     if (Array.isArray(service.ports)) {
       for (const entry of service.ports) {
         const port = asObject(entry);
         const published = port?.published;
-        if (port && published !== undefined && published !== null && published !== "") {
+        if (
+          port &&
+          published !== undefined &&
+          published !== null &&
+          published !== "" &&
+          !isEphemeralPort(published)
+        ) {
           port.published = String(Number(published) + offset);
         }
       }
@@ -351,7 +412,16 @@ export function clonePaths(
     const build = asObject(service.build);
     if (build) {
       add(build.context);
-      add(build.dockerfile);
+      if (
+        typeof build.dockerfile === "string" &&
+        typeof build.context === "string" &&
+        isAbsolute(build.context) &&
+        !isAbsolute(build.dockerfile)
+      ) {
+        add(flavorOf(build.context).resolve(build.context, build.dockerfile));
+      } else {
+        add(build.dockerfile);
+      }
       Object.values(asObject(build.additional_contexts) ?? {}).forEach(add);
     }
     for (const volume of Array.isArray(service.volumes) ? service.volumes : []) {
@@ -370,10 +440,15 @@ export function clonePaths(
   }
 
   return candidates.flatMap((candidate) => {
-    const repo = repos.find(
-      (entry) => (relativeInside(entry.slotPath, candidate)?.length ?? 0) > 0,
-    );
-    return repo ? [{ root: repo.slotPath, path: candidate }] : [];
+    // deepest slotPath wins: a nested repo path must claim its own candidates
+    let best: (typeof repos)[number] | undefined;
+    for (const repo of repos) {
+      const depth = relativeInside(repo.slotPath, candidate)?.length ?? 0;
+      if (depth > 0 && (best === undefined || repo.slotPath.length > best.slotPath.length)) {
+        best = repo;
+      }
+    }
+    return best ? [{ root: best.slotPath, path: candidate }] : [];
   });
 }
 
@@ -388,9 +463,12 @@ export function buildReadAllowances(model: ComposeModel): string[] {
     if (!build) continue;
     const { context, dockerfile } = build;
     if (typeof context !== "string" || typeof dockerfile !== "string") continue;
-    if (!isAbsolute(context) || !isAbsolute(dockerfile)) continue;
-    if (relativeInside(context, dockerfile) === null) {
-      dirs.add(flavorOf(dockerfile).dirname(dockerfile));
+    if (!isAbsolute(context)) continue;
+    const resolved = isAbsolute(dockerfile)
+      ? dockerfile
+      : flavorOf(context).resolve(context, dockerfile);
+    if (relativeInside(context, resolved) === null) {
+      dirs.add(flavorOf(resolved).dirname(resolved));
     }
   }
   return [...dirs];
@@ -413,7 +491,7 @@ export function findSharedResources(
     if (only && !only.has(name)) continue;
     for (const key of ["network_mode", "pid", "ipc"]) {
       if (service[key] === "host") {
-        errors.push(`service '${name}': ${key}: host is not isolated (ports cannot be shifted)`);
+        errors.push(`service '${name}': ${key}: host is not isolated between slots`);
       }
     }
     for (const volume of Array.isArray(service.volumes) ? service.volumes : []) {

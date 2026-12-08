@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { capture, ProcessError, shell, shellQuote } from "../src/process.ts";
+import { capture, ProcessError, shell, shellQuote, stream } from "../src/process.ts";
 
 let dir: string;
 
@@ -23,6 +23,16 @@ describe("shellQuote", () => {
   it("uses double quotes for cmd.exe", () => {
     expect(shellQuote(String.raw`C:\a b\c`, "win32")).toBe(String.raw`"C:\a b\c"`);
     expect(shellQuote('say "hi"', "win32")).toBe('"say ""hi"""');
+  });
+
+  it("rejects cmd.exe values that cannot be quoted safely", () => {
+    expect(() => shellQuote("a\nb", "win32")).toThrow(/newline/);
+    expect(() => shellQuote("a%PATH%b", "win32")).toThrow(/%/);
+  });
+
+  it("doubles a trailing backslash so it cannot escape the closing quote", () => {
+    expect(shellQuote("C:\\dir\\", "win32")).toBe('"C:\\dir\\\\"');
+    expect(shellQuote("C:\\dir\\sub", "win32")).toBe('"C:\\dir\\sub"');
   });
 });
 
@@ -46,6 +56,17 @@ describe("shell", () => {
   it("rejects with the exit code when the command fails", async () => {
     await expect(shell("exit 3")).rejects.toThrow(ProcessError);
     await expect(shell("exit 3")).rejects.toThrow(/exit 3/);
+  });
+});
+
+describe("stream failures", () => {
+  it("retains stderr including a final line without a newline", async () => {
+    await expect(
+      stream(process.execPath, [
+        "-e",
+        "process.stderr.write('engine failed'); process.exitCode = 3",
+      ]),
+    ).rejects.toThrow(/exit 3.*engine failed/s);
   });
 });
 
