@@ -813,6 +813,10 @@ function neverBroughtUp(slot: number): SlotsError {
   return new SlotsError(`slot ${slot} was never brought up; run 'slots up ${slot}'`);
 }
 
+// Next to the slot folder, not inside it: the record must survive `down` removing the
+// folder so a watcher that could not be verified stays tracked for a later run.
+const watchPidFile = (root: string) => `${root}.watch.pid`;
+
 // ponytail: watch takes no lock; it runs until Ctrl+C. It writes its pid so `down` can kill
 // the compose processes it would otherwise leave holding the slot folder (Windows keeps
 // them alive when only the parent dies).
@@ -831,7 +835,7 @@ export async function watch(context: CommandContext, slot: number): Promise<void
     throw new SlotsError(`slot ${slot} has no containers; run 'slots up ${slot}'`);
   }
   const bakeOff = buildReadAllowances(model).length > 0;
-  const pidFile = path.join(slotPaths.root, "watch.pid");
+  const pidFile = watchPidFile(slotPaths.root);
   const record: WatchRecord = { pid: process.pid, started: await processStartTime(process.pid) };
   await writeFile(pidFile, JSON.stringify(record));
   // SIGINT/SIGTERM exit without running `finally`, so clean the pid file there too;
@@ -871,9 +875,10 @@ function readWatchRecord(text: string): WatchRecord | null {
 
 // Kills the process a `slots watch` recorded and its children, then drops the pid file.
 // Only a process whose pid and start time both match the record is killed: after an abrupt
-// exit the OS may have given that pid to an unrelated program.
+// exit the OS may have given that pid to an unrelated program. When the identity probe
+// cannot run on a live process, the record is kept: deleting it would orphan the watcher.
 async function stopWatch(root: string): Promise<void> {
-  const file = path.join(root, "watch.pid");
+  const file = watchPidFile(root);
   let record: WatchRecord | null = null;
   try {
     record = readWatchRecord(await readFile(file, "utf8"));
@@ -889,6 +894,7 @@ async function stopWatch(root: string): Promise<void> {
     console.warn(
       `could not verify that pid ${pid} in ${file} is a 'slots watch'; stop it yourself if it still runs`,
     );
+    return;
   }
   if (alive && started !== null && started === record?.started) {
     if (process.platform === "win32") {

@@ -17,11 +17,35 @@ export function isProcessAlive(pid: number): boolean {
 }
 
 /**
+ * The start-time field of a Linux `/proc/<pid>/stat` line, or null when it is missing or
+ * malformed. comm (field 2) may contain spaces and parentheses, so the fields are counted
+ * from the last ')': state is field 3 and starttime (field 22) sits at index 19.
+ */
+export function procStatStartTime(stat: string): string | null {
+  const end = stat.lastIndexOf(")");
+  if (end === -1) return null;
+  const start = stat
+    .slice(end + 1)
+    .trim()
+    .split(/\s+/)[19];
+  return start !== undefined && /^\d+$/.test(start) ? start : null;
+}
+
+/**
  * An opaque start-time token for `pid`, or null when the process is gone or the time cannot be
  * read. A pid can be reused; the pid and this token together name one process.
  */
 export async function processStartTime(pid: number): Promise<string | null> {
   if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (process.platform === "linux") {
+    // BusyBox ps has no lstart/-p, but every Linux has /proc
+    try {
+      const token = procStatStartTime(readFileSync(`/proc/${pid}/stat`, "utf8"));
+      if (token !== null) return token;
+    } catch {
+      // the process is gone, or /proc is not mounted: try ps below
+    }
+  }
   try {
     const out =
       process.platform === "win32"
