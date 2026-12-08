@@ -12,7 +12,13 @@ export class UnsafePathError extends Error {
  */
 export function assertNoSymlinks(root: string, target: string): void {
   const relative = path.relative(root, target);
-  if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
+  // '..' escapes the root, but a name that merely starts with '..' ('..env') is inside it
+  if (
+    relative === "" ||
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
     throw new UnsafePathError(`${target} is not inside ${root}`);
   }
   let current = root;

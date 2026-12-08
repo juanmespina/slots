@@ -4,6 +4,7 @@ import {
   down,
   locateSlot,
   ls,
+  push,
   showContext,
   start,
   stop,
@@ -12,6 +13,20 @@ import {
   SlotsError,
 } from "./commands.ts";
 import { loadConfig } from "./config.ts";
+import { doctor } from "./preflight.ts";
+
+// which options each command understands; anything else is rejected instead of ignored
+const COMMAND_OPTIONS: Record<string, string[]> = {
+  up: ["config", "branch", "worktree", "help"],
+  down: ["config", "force", "help"],
+  stop: ["config", "help"],
+  start: ["config", "help"],
+  watch: ["config", "help"],
+  ls: ["config", "help"],
+  push: ["config", "help"],
+  context: ["config", "help"],
+  doctor: ["help"],
+};
 
 const USAGE = `Usage: slots <command> [slot] [options]
 
@@ -28,9 +43,12 @@ Commands:
                               does not rebuild, re-clone or run the onUp hooks
                               (use 'up' for that)
   ls                          list slots
+  push <slot>                 push the current branch of each repo of the slot to its
+                              origin remote (clones and worktrees alike)
   context [slot]              print how to run and test a slot; without a slot,
                               the slot that contains the current folder
   watch <slot>                run 'docker compose watch' for the slot
+  doctor                      check that slots' prerequisites are installed
 
 Options:
   --config <file>       slots.yaml to use (default: ./slots.yaml; for
@@ -63,7 +81,33 @@ async function main(): Promise<void> {
   if (command !== "up" && extra.length > 0) {
     throw new SlotsError(`unexpected argument '${extra[0]}'`);
   }
-
+  if (command === "doctor") {
+    if (slotArg !== undefined) throw new SlotsError(`unexpected argument '${slotArg}'`);
+    if (
+      ["config", "branch", "worktree"].some((k) => values[k as never] !== undefined) ||
+      values.force
+    ) {
+      throw new SlotsError("'doctor' takes no options");
+    }
+    if (!(await doctor())) process.exitCode = 1;
+    return;
+  }
+  const commands = new Set(["up", "down", "stop", "start", "watch", "ls", "push", "context"]);
+  if (!commands.has(command)) {
+    throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`);
+  }
+  // a slot argument to a slot-less command would be silently ignored otherwise
+  if (["ls", "doctor"].includes(command) && slotArg !== undefined) {
+    throw new SlotsError(`unexpected argument '${slotArg}'`);
+  }
+  for (const key of ["config", "branch", "worktree", "force"] as const) {
+    const used = key === "force" ? values.force : values[key] !== undefined;
+    if (used && !(COMMAND_OPTIONS[command] ?? []).includes(key)) {
+      throw new SlotsError(`'${command}' does not take --${key}`);
+    }
+  }
+  // commands call ensurePrerequisites() after their own argument validation, so a bad
+  // argument never pays the Docker probes and a stopped engine reports its real cause
   const slotNumber = (value: string) => {
     if (!/^[0-9]+$/.test(value)) throw new SlotsError(`'${value}' is not a slot number`);
     return Number(value);
@@ -97,6 +141,8 @@ async function main(): Promise<void> {
       return watch(context, slot());
     case "ls":
       return ls(context);
+    case "push":
+      return push(context, slot());
     default:
       throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`);
   }

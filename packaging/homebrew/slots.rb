@@ -1,8 +1,8 @@
 class Slots < Formula
   desc "Isolated parallel copies of a multi-repo Docker Compose project"
   homepage "https://github.com/juanmespina/slots"
-  url "https://github.com/juanmespina/slots/releases/download/v#{version}/slots-#{version}.tgz"
   version "0.1.0"
+  url "https://github.com/juanmespina/slots/releases/download/v0.1.0/slots-0.1.0.tgz"
   sha256 "REPLACE_WITH_SHA256_OF_THE_TARBALL"
   license "Apache-2.0"
 

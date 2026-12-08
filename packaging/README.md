@@ -11,14 +11,14 @@ Drafts for installing `slots` with Homebrew (macOS, Linux) and Scoop (Windows). 
 ## Homebrew
 
 1. Once: create the repository `juanmespina/homebrew-slots` and copy `homebrew/slots.rb` to `Formula/slots.rb`.
-2. Fill in `license` and, after each release, `version` and `sha256`.
+2. Fill in `sha256` and bump `version` (and the version inside `url`) after each release.
 3. Test: `brew install --build-from-source ./Formula/slots.rb` and `brew test slots`.
 4. Users: `brew install juanmespina/slots/slots`.
 
 ## Scoop
 
 1. Once: create a bucket repository (for example `juanmespina/scoop-slots`) and copy `scoop/slots.json` to `bucket/slots.json`.
-2. Fill in `license` and, after each release, `version`, the version inside `url`, and `hash`.
+2. Fill in `hash` and bump `version` (and the version inside `url`) after each release.
 3. Test: `scoop install ./bucket/slots.json`, then `slots --help`.
 4. Users: `scoop bucket add slots https://github.com/juanmespina/scoop-slots` and `scoop install slots`.
 
