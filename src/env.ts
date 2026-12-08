@@ -1,5 +1,5 @@
 import { lstatSync, statSync } from "node:fs";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { assertNoSymlinks } from "./safefs.ts";
 
@@ -53,17 +53,55 @@ function insideRepo(repoDir: string, relative: string): string {
   return resolved;
 }
 
-// The permission classes (group 0o070, other 0o007) that can reach `file` through its parent
-// folders: a class without search (x) permission on any parent cannot open the file.
-function reachableClasses(file: string): number {
-  if (process.platform === "win32") return 0o077;
-  let classes = 0o077;
+interface PathReach {
+  /** Every parent folder grants search (x) to everyone. */
+  others: boolean;
+  /**
+   * The gids a user must belong to (one per folder that hides others) for the file's
+   * group bits to be reachable through the path; null when a folder denies traversal to
+   * both other and its group, so no group member reaches at all.
+   */
+  groups: Set<number> | null;
+}
+
+// The permission classes that can reach `file` through its parent folders: a class
+// without search (x) permission on a parent cannot open the file. Group search is not a
+// single bit — each folder grants it to its own group, so group reach is a set of gids.
+function pathReach(file: string): PathReach {
+  let others = true;
+  const groups = new Set<number>();
   for (let dir = path.dirname(path.resolve(file)); ; dir = path.dirname(dir)) {
-    const mode = statSync(dir).mode;
-    if (!(mode & 0o001)) classes &= ~0o007;
-    if (!(mode & 0o011)) classes &= ~0o070;
-    if (path.dirname(dir) === dir) return classes;
+    const { mode, gid } = statSync(dir);
+    if (!(mode & 0o001)) {
+      others = false;
+      if (!(mode & 0o010)) return { others, groups: null };
+      groups.add(gid);
+    }
+    if (path.dirname(dir) === dir) return { others, groups };
   }
+}
+
+/**
+ * The permission classes (a subset of 0o077) a copy at `to` must not inherit from
+ * `from`: those the destination path exposes to users the source path did not expose it
+ * to. Group bits apply to the file's own group, so each side's set of required gids
+ * includes its file's gid; the copy keeps group bits only when its required set is a
+ * subset of the source's — a destination folder owned by a different group than the
+ * source folder otherwise hands the file to users who could not read the source.
+ */
+function deniedClasses(from: string, fromGid: number, to: string, toGid: number): number {
+  if (process.platform === "win32") return 0;
+  const dest = pathReach(to);
+  const source = pathReach(from);
+  let denied = 0;
+  if (dest.others && !source.others) denied |= 0o007;
+  if (dest.groups !== null) {
+    const granted = new Set(dest.groups).add(toGid);
+    const kept =
+      source.groups !== null && [fromGid, ...source.groups].every((gid) => granted.has(gid));
+    if (!kept) denied |= 0o070;
+  }
+  return denied;
 }
 
 /**
@@ -81,26 +119,42 @@ export async function copyEnvFiles(source: string, dest: string, files: string[]
     if (exists(to)) continue;
     await mkdir(path.dirname(to), { recursive: true });
     let content: Buffer;
-    let mode: number;
+    let sourceStat;
     try {
       content = await readFile(from);
-      mode = statSync(from).mode & 0o777;
+      sourceStat = statSync(from);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         throw new EnvError(`env file not found in main checkout: ${from}`);
       }
       throw error;
     }
-    mode &= ~(reachableClasses(to) & ~reachableClasses(from));
+    // Write and chmod go through one handle: a container that swaps the destination for a
+    // link between a path-based write and chmod could redirect the chmod outside the
+    // clone. The copy is published by link, which is atomic and never clobbers, so a
+    // failed write leaves no truncated file behind for a later `up` to mistake for edits.
+    const temporary = `${to}.slots-${process.pid}.tmp`;
+    await rm(temporary, { force: true });
     try {
-      // "wx" fails instead of writing through anything that appeared since the check
-      await writeFile(to, content, { flag: "wx", mode });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-      throw error;
+      const handle = await open(temporary, "wx", 0o600);
+      try {
+        await handle.writeFile(content);
+        const denied = deniedClasses(from, sourceStat.gid, to, (await handle.stat()).gid);
+        const mode = sourceStat.mode & 0o777 & ~denied;
+        // the umask may have removed bits the source has
+        await handle.chmod(mode);
+      } finally {
+        await handle.close();
+      }
+      try {
+        // an existing destination wins, exactly like the check above
+        await link(temporary, to);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+    } finally {
+      await rm(temporary, { force: true });
     }
-    // the umask may have removed bits the source has
-    await chmod(to, mode);
   }
 }
 
@@ -204,13 +258,21 @@ async function setEnvFile(
       if (lines[i] !== undefined && keyLine(key).test(lines[i] as string)) lines.splice(i, 1);
     }
   }
-  // rename replaces a link planted at `file` instead of following it; "wx" refuses an existing temp name
+  // The write and the chmod go through one open handle ("wx" refuses an existing temp
+  // name): a container swapping `file` or the temp path for a link cannot redirect the
+  // chmod to a file outside the clone. rename then replaces a link planted at `file`
+  // instead of following it.
   const temporary = `${file}.slots-${process.pid}.tmp`;
   await rm(temporary, { force: true });
-  await writeFile(temporary, lines.join(eol) + eol, { flag: "wx", mode });
   try {
-    // the umask may have removed bits the old file had
-    await chmod(temporary, mode);
+    const handle = await open(temporary, "wx", mode);
+    try {
+      await handle.writeFile(lines.join(eol) + eol);
+      // the umask may have removed bits the old file had
+      await handle.chmod(mode);
+    } finally {
+      await handle.close();
+    }
     await rename(temporary, file);
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => {});
