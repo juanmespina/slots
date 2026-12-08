@@ -129,6 +129,54 @@ describe("toSlotCompose", () => {
     expect(service(result, "db").ports[0]).toMatchObject({ target: 5432, published: "5632" });
   });
 
+  it("caps every service's memory, with a per-service override winning", () => {
+    const model: ComposeModel = {
+      services: {
+        api: { deploy: { resources: { limits: { cpus: "1.0" }, reservations: { cpus: "0.5" } } } },
+        db: {},
+      },
+    };
+    const result = toSlotCompose(
+      model,
+      options({ repos: [], memory: "2g", serviceMemory: { api: "4g" } }),
+    );
+    expect(service(result, "api").deploy).toEqual({
+      resources: { limits: { cpus: "1.0", memory: "4g" }, reservations: { cpus: "0.5" } },
+    });
+    expect(service(result, "db").deploy).toEqual({ resources: { limits: { memory: "2g" } } });
+  });
+
+  it("drops a mem_limit that would conflict with the slot's memory cap", () => {
+    const model: ComposeModel = { services: { api: { mem_limit: "268435456" } } };
+    const result = toSlotCompose(model, options({ repos: [], memory: "2g" }));
+    expect(service(result, "api")).not.toHaveProperty("mem_limit");
+    expect(service(result, "api").deploy).toEqual({ resources: { limits: { memory: "2g" } } });
+  });
+
+  it("keeps mem_limit when no memory cap is configured", () => {
+    const model: ComposeModel = { services: { api: { mem_limit: "268435456" } } };
+    expect(service(toSlotCompose(model, options({ repos: [] })), "api").mem_limit).toBe(
+      "268435456",
+    );
+  });
+
+  it.each(["0", "00", 0])("leaves an ephemeral published port %j for Docker to pick", (zero) => {
+    const model: ComposeModel = {
+      services: {
+        a: { ports: [{ target: 80, published: zero }] },
+        b: { ports: [{ target: 81, published: zero }] },
+      },
+    };
+    const result = toSlotCompose(model, options({ repos: [] }));
+    expect(service(result, "a").ports).toEqual([{ target: 80, published: zero }]);
+    expect(service(result, "b").ports).toEqual([{ target: 81, published: zero }]);
+  });
+
+  it("leaves services untouched when no memory limit is configured", () => {
+    const model: ComposeModel = { services: { api: { image: "x" } } };
+    expect(service(toSlotCompose(model, options({ repos: [] })), "api").deploy).toBeUndefined();
+  });
+
   it("leaves container-only ports without a published port alone", () => {
     const model: ComposeModel = {
       services: { db: { ports: [{ target: 5432, protocol: "tcp" }] } },
@@ -169,11 +217,10 @@ describe("toSlotCompose", () => {
     expect(() => toSlotCompose(model, options())).toThrow(/external volume 'shared'/);
   });
 
-  it("keeps external networks untouched", () => {
+  it("fails on external networks because they would be shared", () => {
     const model = structuredClone(fixture);
     model.networks = { corp: { name: "corp", external: true } };
-    const result = toSlotCompose(model, options());
-    expect(result.networks?.corp).toEqual({ name: "corp", external: true });
+    expect(() => toSlotCompose(model, options())).toThrow(/external network 'corp'/);
   });
 
   it("points build context, bind sources and watch paths at the slot copy", () => {
@@ -514,7 +561,7 @@ describe("findSharedResources", () => {
     ["ipc", withService({ ipc: "host" })],
   ])("rejects %s: host", (key, model) => {
     expect(findSharedResources(model, sources).errors).toEqual([
-      `service 'app': ${key}: host is not isolated (ports cannot be shifted)`,
+      `service 'app': ${key}: host is not isolated between slots`,
     ]);
   });
 
@@ -618,6 +665,41 @@ describe("read-only .git", () => {
     expect(mounts(toSlotCompose(model, gitOptions()))).toEqual([
       { type: "bind", source: slotRoot, target: "/work" },
       gitMount("worker", "/work/worker/.git"),
+    ]);
+  });
+
+  it("nests the target when the filesystem root is mounted", () => {
+    const model = withMounts([{ type: "bind", source: "/", target: "/host" }]);
+    expect(mounts(toSlotCompose(model, gitOptions()))).toEqual([
+      { type: "bind", source: "/", target: "/host" },
+      gitMount("worker", "/host/home/dev/.slots/demo/2/worker/.git"),
+    ]);
+  });
+
+  it("marks a .git mount read-only whatever its casing on Windows", () => {
+    const model = withMounts([
+      { type: "bind", source: win("C:", "slots", "2", "worker", ".GIT"), target: "/git" },
+    ]);
+    const result = toSlotCompose(
+      model,
+      options({
+        repos: [
+          {
+            name: "worker",
+            sourcePath: win("C:", "src", "demo", "demo-worker"),
+            slotPath: win("C:", "slots", "2", "worker"),
+            hasGit: true,
+          },
+        ],
+      }),
+    );
+    expect(mounts(result)).toEqual([
+      {
+        type: "bind",
+        source: win("C:", "slots", "2", "worker", ".GIT"),
+        target: "/git",
+        read_only: true,
+      },
     ]);
   });
 

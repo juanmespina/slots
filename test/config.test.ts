@@ -83,6 +83,32 @@ hooks: { onUp: ["echo {slot}"] }
     expect(config.hooks.onUp).toEqual(["echo {slot}"]);
   });
 
+  it("parses volumes.copy as a list, as true, and keeps volumes.from", () => {
+    const config = loadConfig(
+      writeConfig(minimal + "volumes: { copy: [db_data], from: main }\n"),
+      home,
+    );
+    expect(config.volumes).toEqual({ copy: ["db_data"], from: "main" });
+
+    expect(loadConfig(writeConfig(minimal + "volumes: { copy: true }\n"), home).volumes).toEqual({
+      copy: true,
+    });
+    expect(loadConfig(writeConfig(minimal), home).volumes).toEqual({ copy: [] });
+  });
+
+  it("parses a global memory cap and a per-service override", () => {
+    const config = loadConfig(
+      writeConfig(minimal + "memory: 2g\nservices: { api: { wait: false, memory: 4g } }\n"),
+      home,
+    );
+    expect(config.memory).toBe("2g");
+    expect(config.services["api"]).toEqual({ wait: false, memory: "4g" });
+  });
+
+  it("rejects a memory value that does not look like a docker size", () => {
+    expect(() => loadConfig(writeConfig(minimal + "memory: plenty\n"), home)).toThrow(/memory/);
+  });
+
   it("fails when the config file is missing", () => {
     expect(() => loadConfig(path.join(dir, "nope.yaml"), home)).toThrow(/config file not found/);
   });
