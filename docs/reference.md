@@ -37,11 +37,13 @@ Use `exec -T` so the command does not need a terminal. `{dir:web}` is quoted for
 
 ## Waiting for services
 
-After starting the containers, `slots up` and `slots start` run `docker compose up --wait` for the services that define a `healthcheck:` in the compose file, so `onUp` and the "Slot is up" message come after those services are healthy. A service that stays unhealthy on purpose can opt out with `services.<name>.wait: false` in `slots.yaml`; it is skipped by `--wait`, and `slots` reports its current `starting` or `unhealthy` status once, without waiting for a health result. The call names only those services, with `--no-deps --no-recreate --no-build`, so it starts and rebuilds nothing and does not run a dependency job a second time. Services without a healthcheck are not waited for: Compose's `--wait` on a service that exits on purpose (a one-shot job that ends with code 0) fails with `exited (0)`, and a compose file does not say which services are jobs. A healthcheck that exists only in the image (`HEALTHCHECK` in a Dockerfile) is not in the compose model and is not waited for; declare it in the compose file. There is no timeout setting: Compose stops waiting when a healthcheck reports `unhealthy`.
+After starting the containers, `slots up` and `slots start` run `docker compose up --wait` for the services that define a `healthcheck:` in the compose file, so `onUp` and the "Slot is up" message come after those services are healthy. A service that stays unhealthy on purpose can opt out with `services.<name>.wait: false` in `slots.yaml`; it is skipped by `--wait`, and `slots` reports its current `starting` or `unhealthy` status once, without waiting for a health result. The call names only those services, with `--no-deps --no-recreate --no-build`, so it starts and rebuilds nothing and does not run a dependency job a second time. Services without a healthcheck are not waited for: Compose's `--wait` on a service that exits on purpose (a one-shot job that ends with code 0) fails with `exited (0)`, and a compose file does not say which services are jobs. A healthcheck that exists only in the image (`HEALTHCHECK` in a Dockerfile) is not in the compose model and is not waited for; declare it in the compose file. `waitTimeout` in `slots.yaml` (default `120s`, written as `120s`/`5m`/`1h`) caps the wait: a service that stays `starting` that long fails `up`/`start` instead of hanging.
 
 ## Ports in env files
 
-For each `env.copy` file, `up` prints a warning for every `KEY=value` whose value puts a published port behind a host-facing address (`localhost:3000`, `127.0.0.1:5432`, `0.0.0.0:8080`, `host.docker.internal:6379`), because the slot publishes it on another port: `[api] .env: API_URL contains port 3000, which slot 2 publishes as 3200; use {port:3000} in env.set`. A port on a container-internal name or a bare value (`PORT=3000`, `postgres://u@db:5432/x`) keeps its meaning inside the slot and does not warn. Keys already in `env.set` are skipped. The warning shows the key and the port, never the value.
+For each `env.copy` file, `up` prints a warning for every `KEY=value` whose value puts a published port behind a host-facing address (`localhost:3000`, `127.0.0.1:5432`, `0.0.0.0:8080`, `[::1]:3000`, `host.docker.internal:6379`), because the slot publishes it on another port: `[api] .env: API_URL contains port 3000, which slot 2 publishes as 3200; use {port:3000} in env.set`. A port on a container-internal name or a bare value (`PORT=3000`, `postgres://u@db:5432/x`) keeps its meaning inside the slot and does not warn. Keys already in `env.set` are skipped. The warning shows the key and the port, never the value.
+
+`service.environment` in the compose file (mapping and `KEY=value` list forms) gets the same check: `service 'web': environment APP_URL contains port 3000, which slot 2 publishes as 3200`. Keys that an `env.set` (worktree mode) or `services.<name>.env` value replaces are judged on the value that actually reaches the container, so the replacement value itself is scanned. `services.<name>.env` values go through the same templates as `env.set`, so `APP_URL: "http://localhost:{port:3000}"` is the usual fix; `rewriteComposePorts: true` in `slots.yaml` instead rewrites every matching host-facing port reference in the generated compose file — the declared compose file on disk is never touched, and each rewritten key is printed.
 
 ## What `up` refuses
 
@@ -59,6 +61,7 @@ It prints a warning, and goes on, for a bind mount of a host path outside every 
 - `slots push <n>`: a repo on a detached HEAD is skipped with a warning. Pure host Git, no Docker needed.
 - `slots stop <n>`: containers, volumes, clones and worktrees stay.
 - `slots start <n>`: does not rebuild, re-clone or run `onUp`; use `slots up` for that. It checks that the host ports of the stopped services are free first, and tells you to run `slots up` when the slot has no containers.
+- `slots focus <n>`: a small background `node:net` TCP forwarder binds the slot's **original** published ports (what the main stack would use, e.g. `localhost:3000`) and pipes every connection to the slot's shifted ports (`localhost:3100`). Raw TCP carries HTTP, TLS and WebSockets untouched, so a fixed-port OAuth callback or a bookmarked `localhost:3000` lands on the focused slot with no sudo, no proxy container and no `/etc/hosts`. `slots focus <m>` switches to another slot (the old forwarder is stopped and its ports released first); `slots focus --off` releases them. `slots ls` marks the focused slot, and `slots down <n>` releases the focus when that slot had it. A canonical port held by another program (the main stack itself, most often) fails with the port and the OS error. `published: 0` (ephemeral) and UDP ports have no canonical port to claim and are skipped. The worker pid, start time and binds live in `<slotsDir>/<name>/focus.json` with the same rules as `watch.pid`: a reused pid is never killed, and an unverifiable live process is left running.
 
 `slots down` prints what it is about to remove before it runs the hooks: the Docker volumes of the project, the clone folders, and the worktrees it keeps. There is no prompt, so it stays scriptable.
 
@@ -114,11 +117,14 @@ A service container can create symlinks or junctions in a clone it mounts, and D
 
 1. removes `container_name`,
 2. adds `slot * portStep` to every published port,
-3. maps every path inside a repo (build context, bind sources, `develop.watch`, `env_file`, secrets, configs) to the slot clone; a URL build context is left alone,
-4. makes `build.dockerfile` absolute (kept as is when it lives outside every repo),
-5. drops pinned `name:` from volumes and networks so the project prefix applies (`external` ones are refused before this by `up`, see above),
-6. sets `restart: "no"` on every service,
-7. fails when host ports collide across slots 0..maxSlots (taking `host_ip` into account) or pass 65535.
+3. merges `env.set` (worktree mode) and `services.<name>.env` values into `service.environment`, then — only with `rewriteComposePorts` — shifts host-facing port references of published ports by the slot offset,
+4. maps every path inside a repo (build context, bind sources, `develop.watch`, `env_file`, secrets, configs) to the slot clone; a URL build context is left alone,
+5. makes `build.dockerfile` absolute (kept as is when it lives outside every repo),
+6. drops pinned `name:` from volumes and networks so the project prefix applies (`external` ones are refused before this by `up`, see above),
+7. sets `restart: "no"` on every service,
+8. fails when host ports collide across slots 0..maxSlots (taking `host_ip` into account) or pass 65535.
+
+The resolved model comes from `docker compose config --format json`. `compose:` in `slots.yaml` takes one file or an ordered list passed as repeated `-f` (later files override earlier ones, so profile services and overrides merge exactly like a manual `docker compose -f a -f b`); without `compose:`, the first of `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml` found in the config folder is used plus its `*.override.yaml`/`.yml` companion. `profiles` goes to every compose call as `--profile`, `envFile` as `--env-file` on `config`, `up` and `start`. The generated slot model keeps the declared `profiles`, so a slot `up` without the flag would refuse the profile-gated services — the flag is on every call, not just the first.
 
 ## Limits of v1
 
