@@ -82,14 +82,23 @@ function pathReach(file: string): PathReach {
 }
 
 /**
- * The permission classes (a subset of 0o077) a copy at `to` must not inherit from
- * `from`: those the destination path exposes to users the source path did not expose it
- * to. Group bits apply to the file's own group, so each side's set of required gids
- * includes its file's gid; the copy keeps group bits only when its required set is a
- * subset of the source's — a destination folder owned by a different group than the
- * source folder otherwise hands the file to users who could not read the source.
+ * The permission bits (a subset of 0o077) a copy at `to` must not keep from the source
+ * `mode`: those the destination path hands to users the source path did not let in.
+ * Group bits apply to the file's own group, so each side's set of required gids includes
+ * its file's gid. When the destination's required set is covered by the source's, every
+ * group member who can reach the copy was already a group member at the source and the
+ * copy keeps the group bits. Otherwise the copy's group class holds users who were mere
+ * others on the source — and POSIX checks a group member against the group bits alone,
+ * never falling back to the other bits — so the group bits may keep at most what the
+ * source granted to others, or nothing when the source path hid the file from others.
  */
-function deniedClasses(from: string, fromGid: number, to: string, toGid: number): number {
+function deniedClasses(
+  from: string,
+  fromGid: number,
+  to: string,
+  toGid: number,
+  mode: number,
+): number {
   if (process.platform === "win32") return 0;
   const dest = pathReach(to);
   const source = pathReach(from);
@@ -97,9 +106,9 @@ function deniedClasses(from: string, fromGid: number, to: string, toGid: number)
   if (dest.others && !source.others) denied |= 0o007;
   if (dest.groups !== null) {
     const granted = new Set(dest.groups).add(toGid);
-    const kept =
+    const covered =
       source.groups !== null && [fromGid, ...source.groups].every((gid) => granted.has(gid));
-    if (!kept) denied |= 0o070;
+    if (!covered) denied |= mode & 0o070 & ~(source.others ? (mode & 0o007) << 3 : 0);
   }
   return denied;
 }
@@ -137,10 +146,19 @@ export async function copyEnvFiles(source: string, dest: string, files: string[]
     await rm(temporary, { force: true });
     try {
       const handle = await open(temporary, "wx", 0o600);
+      let mode: number;
       try {
         await handle.writeFile(content);
-        const denied = deniedClasses(from, sourceStat.gid, to, (await handle.stat()).gid);
-        const mode = sourceStat.mode & 0o777 & ~denied;
+        mode =
+          sourceStat.mode &
+          0o777 &
+          ~deniedClasses(
+            from,
+            sourceStat.gid,
+            to,
+            (await handle.stat()).gid,
+            sourceStat.mode & 0o777,
+          );
         // the umask may have removed bits the source has
         await handle.chmod(mode);
       } finally {
