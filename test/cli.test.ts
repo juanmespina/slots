@@ -8,7 +8,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 const cli = path.resolve(import.meta.dirname, "..", "src", "cli.ts");
 let dir: string;
 
-function run(...args: string[]): Promise<{ code: number; stderr: string }> {
+function runIn(
+  cwd: string | undefined,
+  ...args: string[]
+): Promise<{ code: number; stderr: string }> {
   return new Promise((resolve) => {
     execFile(
       "node",
@@ -20,13 +23,15 @@ function run(...args: string[]): Promise<{ code: number; stderr: string }> {
         "--config",
         path.join(dir, "slots.yaml"),
       ],
-      { encoding: "utf8" },
+      { cwd, encoding: "utf8" },
       (error, _stdout, stderr) => {
         resolve({ code: error ? (typeof error.code === "number" ? error.code : 1) : 0, stderr });
       },
     );
   });
 }
+
+const run = (...args: string[]) => runIn(undefined, ...args);
 
 beforeEach(() => {
   dir = mkdtempSync(path.join(tmpdir(), "slots-cli-"));
@@ -124,5 +129,55 @@ describe("other arguments", () => {
 
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("unexpected argument '2'");
+  });
+});
+
+describe("init arguments", () => {
+  it("rejects options it does not take", async () => {
+    const result = await run("init", "--branch", "x");
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("'init' does not take --branch");
+  });
+
+  it.each([["ls"], ["up", "1"]])("rejects --compose on '%s'", async (...args: string[]) => {
+    const result = await run(...args, "--compose", "x.yml");
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(`'${args[0]}' does not take --compose`);
+  });
+
+  it("rejects positional arguments", async () => {
+    const one = await run("init", "1");
+    expect(one.code).toBe(1);
+    expect(one.stderr).toContain("unexpected argument '1'");
+
+    const two = await run("init", "a", "b");
+    expect(two.code).toBe(1);
+    expect(two.stderr).toContain("unexpected argument 'b'");
+  });
+
+  it("fails when a given compose file is missing", async () => {
+    const result = await runIn(dir, "init", "--compose", "missing.yml");
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("compose file not found");
+  });
+
+  it("fails when no compose file can be detected", async () => {
+    rmSync(path.join(dir, "docker-compose.yml"));
+
+    const result = await runIn(dir, "init");
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("no compose file found");
+  });
+
+  it("refuses to overwrite an existing slots.yaml without --force", async () => {
+    const result = await runIn(dir, "init");
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("already exists");
+    expect(result.stderr).toContain("--force");
   });
 });

@@ -10,13 +10,17 @@ export function compose(project: string, composeFile: string, args: string[]): [
   return ["docker", ["compose", "-p", project, "-f", composeFile, ...args]];
 }
 
-export async function mainComposeModel(config: Config): Promise<ComposeModel> {
+export async function composeModel(composeFile: string): Promise<ComposeModel> {
   const out = await capture(
     "docker",
-    ["compose", "-f", config.composeFile, "config", "--format", "json"],
-    { cwd: path.dirname(config.composeFile) },
+    ["compose", "-f", composeFile, "config", "--format", "json"],
+    { cwd: path.dirname(composeFile) },
   );
   return JSON.parse(out) as ComposeModel;
+}
+
+export function mainComposeModel(config: Config): Promise<ComposeModel> {
+  return composeModel(config.composeFile);
 }
 // null when `up` never wrote the compose file
 export function readSlotModel(composeFile: string, slot: number): ComposeModel | null {

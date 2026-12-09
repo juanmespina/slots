@@ -1,0 +1,524 @@
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { mkdir, open, readFile } from "node:fs/promises";
+import path from "node:path";
+import {
+  asObject,
+  findSharedResources,
+  isRemoteContext,
+  publishedPorts,
+  validatePorts,
+  ComposeError,
+  type ComposeModel,
+  type PublishedPort,
+} from "./compose.ts";
+import { composeModel } from "./docker.ts";
+import { findPortReferences } from "./env.ts";
+import { SlotsError } from "./errors.ts";
+import { ensurePrerequisites } from "./preflight.ts";
+import { ProcessError } from "./process.ts";
+import { hostGitOrNull } from "./repos.ts";
+
+export const COMPOSE_FILE_NAMES = [
+  "compose.yaml",
+  "compose.yml",
+  "docker-compose.yaml",
+  "docker-compose.yml",
+];
+
+const DEFAULT_MAX_SLOTS = 3;
+const PORT_STEP_CANDIDATES = [100, 1000, 10000];
+
+export const AGENTS_SNIPPET = "Run `slots context` to see how to run and test this checkout.";
+
+export interface InitOptions {
+  /** Compose file to inspect; auto-detected in `cwd` when not given. */
+  compose?: string | undefined;
+  /** slots.yaml to write (default: ./slots.yaml). */
+  config?: string | undefined;
+  /** Overwrite an existing file. */
+  force?: boolean | undefined;
+  cwd?: string | undefined;
+}
+
+export interface InitRepo {
+  name: string;
+  /** Absolute path of the main checkout. */
+  root: string;
+  /** Repo path as written into slots.yaml, relative to the config file's folder. */
+  path: string;
+  branchFrom: string;
+  envCopy: string[];
+  envSet: Record<string, string>;
+}
+
+export interface InitPlan {
+  name: string;
+  /** Compose path as written into slots.yaml, relative to the config file's folder. */
+  compose: string;
+  portStep: number;
+  repos: InitRepo[];
+  ports: PublishedPort[];
+  /**
+   * env.set entries held back because the value may hold a secret (credentials).
+   * Rendered as comments in the file and printed as warnings, never written.
+   */
+  manualSet: { repo: string; key: string; ports: number[] }[];
+  warnings: string[];
+}
+
+/** slots.yaml identifiers accept lowercase letters, digits, '-' and '_'. */
+export function sanitizeName(raw: string, fallback = "app"): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/-+$/, "");
+  return cleaned === "" ? fallback : cleaned;
+}
+
+/** The compose file `init` inspects: `given`, or the first known name found in `cwd`. */
+export function resolveComposeFile(cwd: string, given: string | undefined): string {
+  for (const name of given === undefined ? COMPOSE_FILE_NAMES : [given]) {
+    const file = path.resolve(cwd, name);
+    if (existsSync(file) && statSync(file).isFile()) return file;
+  }
+  if (given !== undefined) {
+    throw new SlotsError(`compose file not found: ${path.resolve(cwd, given)}`);
+  }
+  throw new SlotsError(
+    `no compose file found in ${cwd} (looked for ${COMPOSE_FILE_NAMES.join(", ")}); ` +
+      "pass --compose <file>",
+  );
+}
+
+// `git rev-parse --show-toplevel` prints forward slashes everywhere; resolve normalizes
+// the separators without depending on realpath behavior for the dedupe key.
+async function repoRootOf(dir: string): Promise<string | null> {
+  const top = await hostGitOrNull(dir, "rev-parse", "--show-toplevel");
+  return top === null || top === "" ? null : path.resolve(top);
+}
+
+/**
+ * The Git checkouts behind `model`'s build contexts and bind mount sources, plus `cwd`'s
+ * checkout when nothing else matched (image-only stacks living inside the repo itself).
+ * `missing` lists bind sources that do not exist (`up` would fail on them anyway).
+ */
+export async function discoverRepoRoots(
+  model: ComposeModel,
+  cwd: string,
+): Promise<{ roots: string[]; missing: string[] }> {
+  const candidates: string[] = [];
+  for (const service of Object.values(model.services)) {
+    const build = asObject(service.build);
+    if (typeof build?.context === "string" && !isRemoteContext(build.context)) {
+      candidates.push(build.context);
+    }
+    for (const volume of Array.isArray(service.volumes) ? service.volumes : []) {
+      const bind = asObject(volume);
+      if (bind?.type === "bind" && typeof bind.source === "string") {
+        candidates.push(bind.source);
+      }
+    }
+  }
+
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const missing: string[] = [];
+  for (const candidate of candidates) {
+    let stat;
+    try {
+      stat = statSync(candidate);
+    } catch {
+      missing.push(candidate);
+      continue;
+    }
+    const root = await repoRootOf(stat.isDirectory() ? candidate : path.dirname(candidate));
+    if (root === null) continue;
+    const key = realpathSync(root);
+    if (!seen.has(key)) {
+      seen.add(key);
+      roots.push(root);
+    }
+  }
+  if (roots.length === 0) {
+    const root = await repoRootOf(cwd);
+    if (root !== null) roots.push(root);
+  }
+  return { roots, missing };
+}
+
+/**
+ * The repo's default branch: origin/HEAD, then a local main/master/develop, then the
+ * checked-out branch, then "main". Never a hardcoded guess when Git can answer.
+ */
+export async function detectDefaultBranch(root: string): Promise<string> {
+  const head = await hostGitOrNull(
+    root,
+    "symbolic-ref",
+    "--short",
+    "--quiet",
+    "refs/remotes/origin/HEAD",
+  );
+  if (head !== null && head.startsWith("origin/") && head.length > "origin/".length) {
+    return head.slice("origin/".length);
+  }
+  for (const name of ["main", "master", "develop"]) {
+    const found = await hostGitOrNull(
+      root,
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      `refs/heads/${name}`,
+    );
+    if (found !== null) return name;
+  }
+  const current = await hostGitOrNull(root, "branch", "--show-current");
+  return current === null || current === "" ? "main" : current;
+}
+
+// a port that follows a host-facing address, inside an .env value
+const HOST_PORT_VALUE = /(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal):(\d+)/g;
+
+// env_file entries of every service, as absolute paths (docker compose config resolves them)
+function modelEnvFiles(model: ComposeModel): string[] {
+  const files: string[] = [];
+  for (const service of Object.values(model.services)) {
+    const envFile = service.env_file;
+    const entries = Array.isArray(envFile) ? envFile : envFile === undefined ? [] : [envFile];
+    for (const entry of entries) {
+      const file = typeof entry === "string" ? entry : asObject(entry)?.path;
+      if (typeof file === "string") files.push(file);
+    }
+  }
+  return files;
+}
+
+/** `abs` as a `/`-separated path inside `root`, or null when it lies outside. */
+function insideRepoRel(root: string, abs: string): string | null {
+  const rel = path.relative(root, abs);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return null;
+  }
+  return rel.split(path.sep).join("/");
+}
+
+/**
+ * True when `rel` exists under `root` and Git does not track it: a clone will not have it,
+ * so it belongs to env.copy. Tracked files ship with the clone and are skipped.
+ */
+async function needsCopy(root: string, rel: string): Promise<boolean> {
+  const abs = path.join(root, rel);
+  if (!existsSync(abs) || !statSync(abs).isFile()) return false;
+  return (await hostGitOrNull(root, "ls-files", "--error-unmatch", "--", rel)) === null;
+}
+
+/** The raw value of a `KEY=` (or `export KEY=`) line, with one level of quotes stripped. */
+function envValue(text: string, key: string): string | null {
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*(?:export\s+)?([^=\s]+)\s*=\s*(.*)$/.exec(line);
+    if (match === null || match[1] !== key) continue;
+    let value = (match[2] ?? "").trim();
+    const quote = value[0];
+    if (value.length >= 2 && (quote === '"' || quote === "'") && value.endsWith(quote)) {
+      value = value.slice(1, -1);
+    }
+    return value;
+  }
+  return null;
+}
+
+interface EnvPlan {
+  copy: string[];
+  set: Record<string, string>;
+  manual: { key: string; ports: number[] }[];
+}
+
+/**
+ * Untracked env files for `env.copy` (`.env` at the root plus the `env_file`s the compose
+ * model points into the repo) and `env.set` templates for the values that name a published
+ * port behind a host address. A value holding credentials (`user:pass@`) is never written
+ * into slots.yaml: it goes to `manual` so the file can carry a comment instead.
+ */
+async function discoverEnv(
+  root: string,
+  model: ComposeModel,
+  published: ReadonlySet<number>,
+): Promise<EnvPlan> {
+  const copy: string[] = [];
+  const seen = new Set<string>();
+  const add = async (abs: string): Promise<void> => {
+    const rel = insideRepoRel(root, abs);
+    if (rel === null || seen.has(rel)) return;
+    seen.add(rel);
+    if (await needsCopy(root, rel)) copy.push(rel);
+  };
+  await add(path.join(root, ".env"));
+  for (const abs of modelEnvFiles(model)) await add(abs);
+
+  const set: Record<string, string> = {};
+  const manual: { key: string; ports: number[] }[] = [];
+  for (const rel of copy) {
+    const text = await readFile(path.join(root, rel), "utf8");
+    const byKey = new Map<string, Set<number>>();
+    for (const { key, port } of findPortReferences(text, published, new Set())) {
+      const ports = byKey.get(key) ?? new Set<number>();
+      ports.add(port);
+      byKey.set(key, ports);
+    }
+    for (const [key, ports] of byKey) {
+      if (key in set) continue;
+      const value = envValue(text, key);
+      if (value === null) continue;
+      if (value.includes("@")) {
+        manual.push({ key, ports: [...ports] });
+        continue;
+      }
+      set[key] = value.replace(HOST_PORT_VALUE, (match, host: string, port: string) =>
+        ports.has(Number(port)) ? `${host}:{port:${port}}` : match,
+      );
+    }
+  }
+  return { copy, set, manual };
+}
+
+/** The smallest candidate step that lets slots 0..maxSlots publish without colliding. */
+export function choosePortStep(model: ComposeModel, maxSlots = DEFAULT_MAX_SLOTS): number {
+  let last: ComposeError | null = null;
+  for (const step of PORT_STEP_CANDIDATES) {
+    try {
+      validatePorts(model, { maxSlots, portStep: step });
+      return step;
+    } catch (error) {
+      if (!(error instanceof ComposeError)) throw error;
+      last = error;
+    }
+  }
+  throw new SlotsError(
+    `could not find a working portStep (tried ${PORT_STEP_CANDIDATES.join(", ")}): ` +
+      `${last?.message}; lower maxSlots or change the published ports`,
+  );
+}
+
+/**
+ * Everything `slots init` knows about the project: repo roots, branches, env files,
+ * a working portStep and the warnings worth printing. Pure logic over the resolved model;
+ * Git and the filesystem are the only side effects (read-only).
+ */
+export async function planInit(options: {
+  model: ComposeModel;
+  composeFile: string;
+  configFile: string;
+  cwd: string;
+}): Promise<InitPlan> {
+  const { model, composeFile, configFile, cwd } = options;
+  const configDir = path.dirname(configFile);
+  const relative = (p: string): string => {
+    const rel = path.relative(configDir, p);
+    // another drive on Windows: keep the absolute path, with '/' separators
+    if (path.isAbsolute(rel)) return rel.split(path.sep).join("/");
+    const slashed = rel.split(path.sep).join("/");
+    return slashed === "" ? "." : slashed.startsWith(".") ? slashed : `./${slashed}`;
+  };
+
+  const { roots, missing } = await discoverRepoRoots(model, cwd);
+  if (roots.length === 0) {
+    throw new SlotsError(
+      `no Git checkout found: none of the build contexts or bind mounts of ` +
+        `${path.basename(composeFile)} is inside a Git repository, and ${cwd} is not one ` +
+        "either; 'slots init' needs at least one repository to clone",
+    );
+  }
+
+  const warnings = missing.map(
+    (source) => `bind mount ${source} does not exist; 'slots up' fails on missing bind sources`,
+  );
+  const shared = findSharedResources(model, roots);
+  warnings.push(...shared.warnings);
+  for (const error of shared.errors) {
+    warnings.push(`'slots up' will refuse this stack until it is fixed: ${error}`);
+  }
+  for (const [name, service] of Object.entries(model.services)) {
+    const profiles = Array.isArray(service.profiles)
+      ? service.profiles.filter((p): p is string => typeof p === "string")
+      : [];
+    if (profiles.length > 0) {
+      warnings.push(
+        `service '${name}' only runs under Compose profile(s) ${profiles.join(", ")}; ` +
+          "'slots up' does not start profile-gated services",
+      );
+    }
+  }
+
+  const ports = publishedPorts(model);
+  const published = new Set(ports.map((port) => port.port));
+  const usedNames = new Set<string>();
+  const repos: InitRepo[] = [];
+  const manualSet: InitPlan["manualSet"] = [];
+  for (const root of roots) {
+    const base = sanitizeName(path.basename(root));
+    let name = base;
+    for (let i = 2; usedNames.has(name); i++) name = `${base}-${i}`;
+    usedNames.add(name);
+    const env = await discoverEnv(root, model, published);
+    repos.push({
+      name,
+      root,
+      path: relative(root),
+      branchFrom: await detectDefaultBranch(root),
+      envCopy: env.copy,
+      envSet: env.set,
+    });
+    manualSet.push(...env.manual.map((m) => ({ repo: name, key: m.key, ports: m.ports })));
+  }
+
+  const portStep = choosePortStep(model);
+  if (portStep !== PORT_STEP_CANDIDATES[0]) {
+    warnings.push(
+      `portStep ${PORT_STEP_CANDIDATES[0]} collides with the ports of this compose file; ` +
+        `wrote portStep ${portStep}`,
+    );
+  }
+
+  return {
+    name: sanitizeName(
+      typeof model.name === "string" && model.name !== ""
+        ? model.name
+        : path.basename(path.dirname(composeFile)),
+    ),
+    compose: relative(composeFile),
+    portStep,
+    repos,
+    ports,
+    manualSet,
+    warnings,
+  };
+}
+
+/** The commented slots.yaml. Strings go through JSON quoting, which YAML accepts. */
+export function renderSlotsYaml(plan: InitPlan): string {
+  const q = (value: string): string => JSON.stringify(value);
+  const lines: string[] = [
+    "# Generated by `slots init`. Docs: https://github.com/juanmespina/slots",
+    `name: ${q(plan.name)} # Compose project prefix; slot N is ${plan.name}-slotN`,
+    `compose: ${q(plan.compose)}`,
+    `maxSlots: ${DEFAULT_MAX_SLOTS} # highest slot number`,
+    `portStep: ${plan.portStep} # slot N publishes each host port + N * portStep`,
+    "# slotsDir: ~/.slots # clones and generated files; keep it outside synced folders",
+    "# Optional keys: hooks.onUp/onDown, services.<name>.wait/memory, volumes.copy, memory",
+    "repos:",
+  ];
+  for (const repo of plan.repos) {
+    lines.push(
+      `  - name: ${q(repo.name)}`,
+      `    path: ${q(repo.path)} # main checkout; only read`,
+      `    branchFrom: ${q(repo.branchFrom)} # start point when the slot branch does not exist`,
+    );
+    const envLines: string[] = [];
+    if (repo.envCopy.length > 0) {
+      envLines.push(
+        `      copy: [${repo.envCopy.map(q).join(", ")}] # untracked files copied into the clone when missing`,
+      );
+    }
+    const entries = Object.entries(repo.envSet);
+    if (entries.length > 0) {
+      envLines.push("      set: # KEY=value lines written into <repo>/.env on every 'up'");
+      for (const [key, value] of entries) envLines.push(`        ${q(key)}: ${q(value)}`);
+    }
+    for (const manual of plan.manualSet.filter((m) => m.repo === repo.name)) {
+      envLines.push(
+        `      # ${manual.key} referenced localhost:${manual.ports.join(", ")} but may hold a secret,`,
+        `      # so the value was not copied. Set it yourself, e.g.:`,
+        `      #   ${q(manual.key)}: ${q(`postgres://user:pass@localhost:{port:${manual.ports[0]}}/db`)}`,
+      );
+    }
+    if (envLines.length > 0) lines.push("    env:", ...envLines);
+  }
+  return lines.join("\n") + "\n";
+}
+
+function printPlan(plan: InitPlan, configFile: string): void {
+  console.log(`Wrote ${configFile}`);
+  console.log("repos:");
+  for (const repo of plan.repos) {
+    console.log(`  ${repo.name}: ${repo.path} (branchFrom: ${repo.branchFrom})`);
+  }
+  if (plan.ports.length > 0) {
+    console.log("published ports:");
+    for (const port of plan.ports) {
+      console.log(
+        `  ${port.service}: http://${port.hostIp ?? "localhost"}:${port.port} ` +
+          `(slot 1: ${port.port + plan.portStep})`,
+      );
+    }
+  }
+  for (const warning of plan.warnings) console.warn(`warning: ${warning}`);
+  for (const manual of plan.manualSet) {
+    console.warn(
+      `warning: [${manual.repo}] ${manual.key} holds localhost:${manual.ports.join(", ")} ` +
+        "but may contain a secret; the file comments how to set it",
+    );
+  }
+  console.log("\nNext:");
+  console.log(`  slots up 1 --branch <branch>`);
+  console.log("Tell your coding agent (add to AGENTS.md or CLAUDE.md of each repo):");
+  console.log(`  ${AGENTS_SNIPPET}`);
+}
+
+/**
+ * Writes the slots.yaml for `plan`'s inputs and prints the summary. Split from `init` so
+ * tests can run the whole file-writing flow with an injected compose model, no Docker.
+ */
+export async function initRun(options: {
+  model: ComposeModel;
+  composeFile: string;
+  configFile: string;
+  cwd: string;
+  force?: boolean | undefined;
+}): Promise<InitPlan> {
+  const { configFile } = options;
+  if (!options.force && existsSync(configFile)) {
+    throw new SlotsError(`${configFile} already exists; pass --force to overwrite it`);
+  }
+  const plan = await planInit(options);
+  await mkdir(path.dirname(configFile), { recursive: true });
+  try {
+    const handle = await open(configFile, options.force ? "w" : "wx");
+    try {
+      await handle.writeFile(renderSlotsYaml(plan));
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new SlotsError(`${configFile} already exists; pass --force to overwrite it`);
+    }
+    throw error;
+  }
+  printPlan(plan, configFile);
+  return plan;
+}
+
+/** `slots init`: find the compose file, resolve it with Docker and write a slots.yaml. */
+export async function init(options: InitOptions = {}): Promise<void> {
+  const cwd = options.cwd ?? process.cwd();
+  const composeFile = resolveComposeFile(cwd, options.compose);
+  const configFile = path.resolve(cwd, options.config ?? "slots.yaml");
+  if (!options.force && existsSync(configFile)) {
+    throw new SlotsError(`${configFile} already exists; pass --force to overwrite it`);
+  }
+  await ensurePrerequisites();
+  let model: ComposeModel;
+  try {
+    model = await composeModel(composeFile);
+  } catch (error) {
+    if (error instanceof ProcessError) {
+      throw new SlotsError(
+        `could not resolve ${composeFile}:\n${error.stderr.trim()}\n` +
+          "A missing variable usually comes from a .env file next to the compose file; " +
+          "create it (or export the variable) and run 'slots init' again.",
+      );
+    }
+    throw error;
+  }
+  await initRun({ model, composeFile, configFile, cwd, force: options.force });
+}
