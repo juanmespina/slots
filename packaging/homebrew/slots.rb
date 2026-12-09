@@ -1,11 +1,12 @@
 class Slots < Formula
   desc "Isolated parallel copies of a multi-repo Docker Compose project"
   homepage "https://github.com/juanmespina/slots"
-  version "0.1.0"
-  url "https://github.com/juanmespina/slots/releases/download/v0.1.0/slots-0.1.0.tgz"
-  sha256 "REPLACE_WITH_SHA256_OF_THE_TARBALL"
+  version "__VERSION__"
+  url "https://github.com/juanmespina/slots/releases/download/v__VERSION__/slots-__VERSION__.tgz"
+  sha256 "__SHA256__"
   license "Apache-2.0"
 
+  # slots needs Node.js 24 or newer; `node` tracks the newest release (>= 24)
   depends_on "node"
 
   def install

@@ -33,18 +33,28 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: test "$TAG" = "v$(node -p "require('./package.json').version")"
       - run: pnpm pack
-      - name: Smoke-test the tarball
-        run: |
-          mkdir smoke && tar -xzf slots-*.tgz -C smoke
-          cd smoke/package
-          npm install --omit=dev --ignore-scripts
-          node dist/cli.js --help
+      - name: Give the tarball its release name
+        env:
+          TAG: ${{ github.ref_name }}
+        run: mv juanmespina-slots-*.tgz "slots-${TAG#v}.tgz"
+      - name: Smoke-test the tarball through the bin shim
+        env:
+          TAG: ${{ github.ref_name }}
+        # the release artifact itself is installed by design
+        run: | # zizmor: ignore[adhoc-packages]
+          npm install -g "./slots-${TAG#v}.tgz"
+          slots --help
+          slots init --help
       - name: Write the checksum
         env:
           TAG: ${{ github.ref_name }}
         run: sha256sum "slots-${TAG#v}.tgz" > SHA256SUMS
+      - name: Generate the Homebrew and Scoop manifests
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node packaging/render-manifests.mjs --version "${TAG#v}" --sums SHA256SUMS --out manifests
       - name: Create the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" "slots-${TAG#v}.tgz" SHA256SUMS --verify-tag --title "$TAG" --generate-notes
+        run: gh release create "$TAG" "slots-${TAG#v}.tgz" SHA256SUMS manifests/slots.rb manifests/slots.json --verify-tag --title "$TAG" --generate-notes
