@@ -205,6 +205,40 @@ describe("showContext", () => {
     expect(lines.join("\n")).toContain("web: running");
   });
 
+  it("shows the host port Docker assigned to an ephemeral published port", async () => {
+    writeSlot(
+      1,
+      { repos: { api: { branch: "b" } } },
+      {
+        services: { web: { ports: [{ published: "0", target: 80 }] } },
+      },
+    );
+    dockerPs =
+      '{"Service":"web","State":"running","Publishers":[{"URL":"0.0.0.0","TargetPort":80,"PublishedPort":49153,"Protocol":"tcp"}]}';
+    const lines = printed();
+
+    await showContext(loadConfig(writeConfig()), 1);
+
+    expect(lines.join("\n")).toContain("host localhost:49153, other containers web:80");
+    expect(lines.join("\n")).not.toContain("localhost:0");
+  });
+
+  it("reports an ephemeral port with no running binding as not assigned", async () => {
+    writeSlot(
+      1,
+      { repos: { api: { branch: "b" } } },
+      {
+        services: { web: { ports: [{ published: "0", target: 80 }] } },
+      },
+    );
+    dockerPs = '{"Service":"web","State":"exited"}';
+    const lines = printed();
+
+    await showContext(loadConfig(writeConfig()), 1);
+
+    expect(lines.join("\n")).toContain("host not assigned yet, other containers web:80");
+  });
+
   it("rejects a slot outside 1..maxSlots", async () => {
     await expect(showContext(loadConfig(writeConfig()), 9)).rejects.toThrow(/between 1 and 3/);
   });

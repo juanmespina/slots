@@ -29,7 +29,7 @@ import {
   type CommandContext,
 } from "../src/commands.ts";
 import { loadConfig } from "../src/config.ts";
-import { processStartTime } from "../src/lock.ts";
+import { legacyProcessStartTime, processStartTime } from "../src/lock.ts";
 import { dockerAvailable } from "./docker.ts";
 
 // Error paths that fail before any container is started.
@@ -396,15 +396,14 @@ describe.skipIf(!dockerAvailable)("down", () => {
 });
 
 describe.skipIf(!dockerAvailable || process.platform === "win32")("down with a watch.pid", () => {
+  const pidFile = () => `${slotFolder()}.watch.pid`;
+
   async function recorded(started: (pid: number) => Promise<string | null>) {
     const child = spawn("sleep", ["30"], { stdio: "ignore" });
     const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
     const pid = child.pid as number;
     mkdirSync(slotFolder(), { recursive: true });
-    writeFileSync(
-      path.join(slotFolder(), "watch.pid"),
-      JSON.stringify({ pid, started: await started(pid) }),
-    );
+    writeFileSync(pidFile(), JSON.stringify({ pid, started: await started(pid) }));
     return { child, exited };
   }
 
@@ -413,6 +412,7 @@ describe.skipIf(!dockerAvailable || process.platform === "win32")("down with a w
     await down(context(), 1, false);
     await exited;
     expect(existsSync(slotFolder())).toBe(false);
+    expect(existsSync(pidFile())).toBe(false);
   });
 
   it("leaves a process alone whose start time does not match the record", async () => {
@@ -423,6 +423,42 @@ describe.skipIf(!dockerAvailable || process.platform === "win32")("down with a w
       expect(child.signalCode).toBeNull();
     } finally {
       child.kill();
+    }
+  });
+
+  it("stops a watcher recorded by the old pid file inside the slot folder", async () => {
+    // versions before the move wrote <slot>/watch.pid with a `ps`-format token
+    const child = spawn("sleep", ["30"], { stdio: "ignore" });
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    mkdirSync(slotFolder(), { recursive: true });
+    writeFileSync(
+      path.join(slotFolder(), "watch.pid"),
+      JSON.stringify({
+        pid: child.pid,
+        started: await legacyProcessStartTime(child.pid as number),
+      }),
+    );
+
+    await down(context(), 1, false);
+
+    await exited;
+    expect(existsSync(slotFolder())).toBe(false);
+  });
+
+  it("keeps the pid file and the process when the watcher cannot be verified", async () => {
+    // a null recorded token is what a watcher leaves when it cannot read its own start
+    // time; the live process then cannot be proven to be the watcher
+    const { child } = await recorded(async () => null);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await down(context(), 1, false);
+      expect(child.exitCode).toBeNull();
+      expect(warn.mock.calls.flat().join(" ")).toContain("could not verify");
+      // the record survives outside the deleted slot folder, so a later down can stop it
+      expect(JSON.parse(readFileSync(pidFile(), "utf8")).pid).toBe(child.pid);
+    } finally {
+      child.kill();
+      rmSync(pidFile(), { force: true });
     }
   });
 });

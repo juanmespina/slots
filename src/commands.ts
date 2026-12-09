@@ -7,6 +7,7 @@ import {
   buildReadAllowances,
   clonePaths,
   findSharedResources,
+  isEphemeralPort,
   publishedPorts,
   toSlotCompose,
   type ComposeModel,
@@ -28,13 +29,20 @@ import {
 import {
   BAKE_ENTITLEMENTS_OFF,
   compose,
+  containerPorts,
   mainComposeModel,
   readSlotModel,
   serviceStates,
 } from "./docker.ts";
 import { SlotsError } from "./errors.ts";
-import { isProcessAlive, locked, processStartTime } from "./lock.ts";
-import { assertPortsFree, describePorts, servicePorts } from "./ports.ts";
+import { isProcessAlive, legacyProcessStartTime, locked, processStartTime } from "./lock.ts";
+import {
+  assertPortsFree,
+  assignedPort,
+  describePorts,
+  hasEphemeralPorts,
+  servicePorts,
+} from "./ports.ts";
 import { assertNoSymlinks } from "./safefs.ts";
 import {
   assertSlot,
@@ -379,7 +387,8 @@ async function upUnlocked(
       console.log(`\nslot ${slot} did not come up. Its folders and ports:`);
       for (const [name, dir] of Object.entries(slotPaths.repoDirs))
         console.log(`  ${name}: ${dir}`);
-      for (const line of describePorts(slotModel, starting)) console.log(`  ${line}`);
+      const assigned = await assignedPorts(slotPaths.project, slotModel, starting);
+      for (const line of describePorts(slotModel, starting, assigned)) console.log(`  ${line}`);
       throw error;
     }
 
@@ -389,7 +398,8 @@ async function upUnlocked(
 
     console.log(`\nSlot ${slot} is up. Work in these folders and push with git:`);
     for (const [name, dir] of Object.entries(slotPaths.repoDirs)) console.log(`  ${name}: ${dir}`);
-    for (const line of describePorts(slotModel, starting)) console.log(`  ${line}`);
+    const assigned = await assignedPorts(slotPaths.project, slotModel, starting);
+    for (const line of describePorts(slotModel, starting, assigned)) console.log(`  ${line}`);
   } catch (error) {
     // a clone left on the source's detached HEAD looks like --branch was ignored; say so
     for (const repo of cloned) {
@@ -767,6 +777,18 @@ function missingBindSources(model: ComposeModel, only: Set<string> | null): stri
   return missing;
 }
 
+// The host ports Docker actually assigned, for printing ephemeral (`published: "0"`)
+// ports. Empty when nothing is ephemeral or when the query fails — a failing `up`
+// must still print what it can.
+async function assignedPorts(
+  project: string,
+  model: ComposeModel,
+  only: Set<string> | null,
+): Promise<Map<string, Map<string, number>>> {
+  if (!hasEphemeralPorts(model, only)) return new Map();
+  return containerPorts(project).catch(() => new Map<string, Map<string, number>>());
+}
+
 // docker follows links on the host, and service containers can create them inside a clone
 function assertCloneLinksSafe(model: ComposeModel, repos: SlotRepo[]): void {
   for (const entry of clonePaths(model, repos)) assertNoSymlinks(entry.root, entry.path);
@@ -791,6 +813,19 @@ function neverBroughtUp(slot: number): SlotsError {
   return new SlotsError(`slot ${slot} was never brought up; run 'slots up ${slot}'`);
 }
 
+// Next to the slot folder, not inside it: the record must survive `down` removing the
+// folder so a watcher that could not be verified stays tracked for a later run.
+const watchPidFile = (root: string) => `${root}.watch.pid`;
+
+// Every place a watcher may have recorded itself. Versions that wrote the record inside
+// the slot folder also wrote the `ps`/PowerShell start-time token, so each location is
+// probed with the format that wrote it — an upgrader's live watcher otherwise survives
+// `down` while its record is deleted with the folder.
+const watchPidFiles = (root: string) => [
+  { file: watchPidFile(root), probe: processStartTime },
+  { file: path.join(root, "watch.pid"), probe: legacyProcessStartTime },
+];
+
 // ponytail: watch takes no lock; it runs until Ctrl+C. It writes its pid so `down` can kill
 // the compose processes it would otherwise leave holding the slot folder (Windows keeps
 // them alive when only the parent dies).
@@ -809,7 +844,7 @@ export async function watch(context: CommandContext, slot: number): Promise<void
     throw new SlotsError(`slot ${slot} has no containers; run 'slots up ${slot}'`);
   }
   const bakeOff = buildReadAllowances(model).length > 0;
-  const pidFile = path.join(slotPaths.root, "watch.pid");
+  const pidFile = watchPidFile(slotPaths.root);
   const record: WatchRecord = { pid: process.pid, started: await processStartTime(process.pid) };
   await writeFile(pidFile, JSON.stringify(record));
   // SIGINT/SIGTERM exit without running `finally`, so clean the pid file there too;
@@ -847,44 +882,51 @@ function readWatchRecord(text: string): WatchRecord | null {
   }
 }
 
+// Kills `pid` and every process below it, so the `compose watch` children that would
+// keep holding the slot folder die with their parent.
+async function killWatchTree(pid: number): Promise<void> {
+  if (process.platform === "win32") {
+    await capture("taskkill", ["/PID", String(pid), "/T", "/F"]).catch(() => {});
+    return;
+  }
+  const killTree = async (target: number): Promise<void> => {
+    const out = await capture("pgrep", ["-P", String(target)]).catch(() => "");
+    for (const child of out.split("\n").filter(Boolean).map(Number)) await killTree(child);
+    try {
+      process.kill(target, "SIGTERM");
+    } catch {
+      // already gone
+    }
+  };
+  await killTree(pid);
+}
+
 // Kills the process a `slots watch` recorded and its children, then drops the pid file.
 // Only a process whose pid and start time both match the record is killed: after an abrupt
-// exit the OS may have given that pid to an unrelated program.
+// exit the OS may have given that pid to an unrelated program. When the identity probe
+// cannot run on a live process, the record is kept: deleting it would orphan the watcher.
 async function stopWatch(root: string): Promise<void> {
-  const file = path.join(root, "watch.pid");
-  let record: WatchRecord | null = null;
-  try {
-    record = readWatchRecord(await readFile(file, "utf8"));
-  } catch {
-    // no pid file: nothing was watching
-  }
-  const pid = record?.pid ?? 0;
-  // a junk value like -1 would signal whole process groups on POSIX, and pid is never this
-  // process
-  const alive = Number.isInteger(pid) && pid > 0 && pid !== process.pid && isProcessAlive(pid);
-  const started = alive ? await processStartTime(pid) : null;
-  if (alive && (!record?.started || started === null)) {
-    console.warn(
-      `could not verify that pid ${pid} in ${file} is a 'slots watch'; stop it yourself if it still runs`,
-    );
-  }
-  if (alive && started !== null && started === record?.started) {
-    if (process.platform === "win32") {
-      await capture("taskkill", ["/PID", String(pid), "/T", "/F"]).catch(() => {});
-    } else {
-      const killTree = async (target: number): Promise<void> => {
-        const out = await capture("pgrep", ["-P", String(target)]).catch(() => "");
-        for (const child of out.split("\n").filter(Boolean).map(Number)) await killTree(child);
-        try {
-          process.kill(target, "SIGTERM");
-        } catch {
-          // already gone
-        }
-      };
-      await killTree(pid);
+  for (const { file, probe } of watchPidFiles(root)) {
+    let record: WatchRecord | null = null;
+    try {
+      record = readWatchRecord(await readFile(file, "utf8"));
+    } catch {
+      // no pid file: nothing was watching
     }
+    const pid = record?.pid ?? 0;
+    // a junk value like -1 would signal whole process groups on POSIX, and pid is never this
+    // process
+    const alive = Number.isInteger(pid) && pid > 0 && pid !== process.pid && isProcessAlive(pid);
+    const started = alive ? await probe(pid) : null;
+    if (alive && (!record?.started || started === null)) {
+      console.warn(
+        `could not verify that pid ${pid} in ${file} is a 'slots watch'; stop it yourself if it still runs`,
+      );
+      continue;
+    }
+    if (alive && started !== null && started === record?.started) await killWatchTree(pid);
+    await rm(file, { force: true });
   }
-  await rm(file, { force: true });
 }
 
 /** Stops the containers of slot `slot`; containers, volumes, clones and worktrees stay. */
@@ -1023,7 +1065,8 @@ export async function ls(context: CommandContext): Promise<void> {
         const model = JSON.parse(await readFile(slotPaths.composeFile, "utf8")) as ComposeModel;
         // services that never had a container keep their port hidden: it was never bound
         const created = new Set((await serviceStates(slotPaths.project)).keys());
-        for (const line of describePorts(model, created)) console.log(`  ${line}`);
+        const assigned = await assignedPorts(slotPaths.project, model, created);
+        for (const line of describePorts(model, created, assigned)) console.log(`  ${line}`);
       } catch {
         console.log(`  (could not read ${slotPaths.composeFile})`);
       }
@@ -1133,13 +1176,20 @@ export async function showContext(config: Config, slot: number): Promise<void> {
   }
 
   const states = await serviceStates(slotPaths.project);
+  const assigned = await assignedPorts(slotPaths.project, model, null);
   console.log("services:");
   for (const [name, service] of Object.entries(model.services)) {
     const state = states.get(name);
     console.log(`  ${name}: ${state ?? "not created"}`);
     if (!state) continue;
     for (const port of servicePorts(service)) {
-      const host = port.published ? `localhost:${String(port.published)}` : "not published";
+      let host = "not published";
+      if (port.published) {
+        const bound = isEphemeralPort(port.published)
+          ? assignedPort(assigned, name, port)
+          : Number(port.published);
+        host = bound === undefined ? "not assigned yet" : `localhost:${bound}`;
+      }
       console.log(`    host ${host}, other containers ${name}:${String(port.target)}`);
     }
   }
