@@ -168,7 +168,25 @@ export async function copyEnvFiles(source: string, dest: string, files: string[]
         // an existing destination wins, exactly like the check above
         await link(temporary, to);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "EEXIST") {
+          if (code !== "EPERM" && code !== "ENOSYS" && code !== "ENOTSUP") throw error;
+          // a filesystem without hard links (exFAT, some network mounts): an exclusive
+          // create keeps the no-clobber rule and the handle keeps chmod off the path; it
+          // is not atomic like link, but nothing else offers no-clobber there
+          const out = await open(to, "wx", mode).catch((openError: NodeJS.ErrnoException) => {
+            if (openError.code === "EEXIST") return null;
+            throw openError;
+          });
+          if (out !== null) {
+            try {
+              await out.writeFile(content);
+              await out.chmod(mode);
+            } finally {
+              await out.close();
+            }
+          }
+        }
       }
     } finally {
       await rm(temporary, { force: true });
