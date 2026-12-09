@@ -91,11 +91,58 @@ export function resolveComposeFile(cwd: string, given: string | undefined): stri
   );
 }
 
+/**
+ * The real path of `p`, or `p` unchanged when it does not exist. `git rev-parse` resolves
+ * 8.3 short names and junctions while `process.cwd()` and `os.tmpdir()` can hand back the
+ * unresolved spelling on Windows, so every path is canonicalized before it is compared.
+ */
+function canon(p: string): string {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    return p;
+  }
+}
+
 // `git rev-parse --show-toplevel` prints forward slashes everywhere; resolve normalizes
-// the separators without depending on realpath behavior for the dedupe key.
+// the separators and realpath the short-name spelling before it is compared.
 async function repoRootOf(dir: string): Promise<string | null> {
   const top = await hostGitOrNull(dir, "rev-parse", "--show-toplevel");
-  return top === null || top === "" ? null : path.resolve(top);
+  return top === null || top === "" ? null : canon(path.resolve(top));
+}
+
+/**
+ * A copy of `model` with its host paths (build contexts, bind sources, env files)
+ * canonicalized, so they compare equal to the canonical repo roots.
+ */
+function canonicalizeModel(model: ComposeModel): ComposeModel {
+  const result = structuredClone(model);
+  for (const service of Object.values(result.services)) {
+    const build = asObject(service.build);
+    if (typeof build?.context === "string" && !isRemoteContext(build.context)) {
+      build.context = canon(build.context);
+    }
+    for (const volume of Array.isArray(service.volumes) ? service.volumes : []) {
+      const bind = asObject(volume);
+      if (bind?.type === "bind" && typeof bind.source === "string") {
+        bind.source = canon(bind.source);
+      }
+    }
+    const envFile = service.env_file;
+    if (Array.isArray(envFile)) {
+      for (let i = 0; i < envFile.length; i++) {
+        const object = asObject(envFile[i]);
+        if (typeof envFile[i] === "string") envFile[i] = canon(envFile[i]);
+        else if (object && typeof object.path === "string") object.path = canon(object.path);
+      }
+    } else if (typeof envFile === "string") {
+      service.env_file = canon(envFile);
+    } else {
+      const object = asObject(envFile);
+      if (object && typeof object.path === "string") object.path = canon(object.path);
+    }
+  }
+  return result;
 }
 
 /**
@@ -134,7 +181,7 @@ export async function discoverRepoRoots(
     }
     const root = await repoRootOf(stat.isDirectory() ? candidate : path.dirname(candidate));
     if (root === null) continue;
-    const key = realpathSync(root);
+    const key = process.platform === "win32" ? root.toLowerCase() : root;
     if (!seen.has(key)) {
       seen.add(key);
       roots.push(root);
@@ -310,8 +357,10 @@ export async function planInit(options: {
   configFile: string;
   cwd: string;
 }): Promise<InitPlan> {
-  const { model, composeFile, configFile, cwd } = options;
-  const configDir = path.dirname(configFile);
+  const { composeFile, configFile } = options;
+  const model = canonicalizeModel(options.model);
+  const cwd = canon(options.cwd);
+  const configDir = canon(path.dirname(configFile));
   const relative = (p: string): string => {
     const rel = path.relative(configDir, p);
     // another drive on Windows: keep the absolute path, with '/' separators
@@ -385,7 +434,7 @@ export async function planInit(options: {
         ? model.name
         : path.basename(path.dirname(composeFile)),
     ),
-    compose: relative(composeFile),
+    compose: relative(canon(composeFile)),
     portStep,
     repos,
     ports,

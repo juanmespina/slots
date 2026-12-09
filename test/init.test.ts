@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -34,8 +34,10 @@ const git = (cwd: string, ...args: string[]) =>
   }).trim();
 
 function makeRepo(name: string, files: Record<string, string> = {}, branch = "main"): string {
-  const repo = path.join(dir, name);
-  mkdirSync(repo, { recursive: true });
+  mkdirSync(path.join(dir, name), { recursive: true });
+  // realpathSync: on Windows CI runners the temp dir can be an 8.3 short name while
+  // `git rev-parse --show-toplevel` reports the long spelling — compare canonical forms
+  const repo = realpathSync.native(path.join(dir, name));
   git(repo, "init", "-b", branch);
   for (const [file, content] of Object.entries(files)) {
     mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
