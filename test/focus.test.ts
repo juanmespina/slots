@@ -1,0 +1,264 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect, createServer, type Server } from "node:net";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { loadConfig, type Config } from "../src/config.ts";
+import { focus, focusForwards, focusOff, focusedSlot, releaseFocus } from "../src/focus.ts";
+import { isProcessAlive, processStartTime } from "../src/lock.ts";
+import type { ComposeModel } from "../src/compose.ts";
+
+// The worker is spawned as `node src/focus-worker.ts`, so these tests run the real
+// forwarder: no docker needed, the shifted ports are plain local servers.
+let dir: string;
+let config: Config;
+const children: ChildProcess[] = [];
+const servers: (Server | HttpServer)[] = [];
+
+const slotDir = (slot: number) => path.join(config.slotsDir, config.name, String(slot));
+const focusFile = () => path.join(config.slotsDir, config.name, "focus.json");
+
+async function freePort(): Promise<number> {
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = probe.address() as { port: number };
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  return port;
+}
+
+// the generated compose.json of a slot: published ports already shifted by slot*portStep
+function writeSlotModel(slot: number, basePorts: Record<string, number>): void {
+  mkdirSync(slotDir(slot), { recursive: true });
+  const model: ComposeModel = {
+    services: Object.fromEntries(
+      Object.entries(basePorts).map(([name, base]) => [
+        name,
+        {
+          image: "app",
+          ports: [{ target: 80, published: String(base + slot * 100), protocol: "tcp" }],
+        },
+      ]),
+    ),
+  };
+  writeFileSync(path.join(slotDir(slot), "compose.json"), JSON.stringify(model));
+}
+
+// a port a just-killed forwarder held can take a beat to free on Windows: retry briefly
+async function bindServer(server: Server | HttpServer, port: number): Promise<void> {
+  for (const deadline = Date.now() + 5_000; ;) {
+    const error = await new Promise<Error | null>((resolve) => {
+      server.once("error", resolve);
+      server.listen(port, "127.0.0.1", () => resolve(null));
+    });
+    if (error === null) return;
+    if (Date.now() >= deadline) throw error;
+    await sleep(50);
+  }
+}
+
+async function listen(port: number): Promise<Server> {
+  const server = createServer();
+  // a peer that vanishes (the focus worker dying mid-test) must not be an uncaught error
+  server.on("connection", (socket) => socket.on("error", () => {}));
+  servers.push(server);
+  await bindServer(server, port);
+  return server;
+}
+
+async function httpOn(port: number, body: string): Promise<HttpServer> {
+  const server = createHttpServer((_req, res) => res.end(body));
+  server.on("clientError", () => {});
+  servers.push(server);
+  await bindServer(server, port);
+  return server;
+}
+
+async function fetchText(port: number): Promise<string> {
+  const response = await fetch(`http://127.0.0.1:${port}/`);
+  return response.text();
+}
+
+beforeEach(async () => {
+  dir = mkdtempSync(path.join(tmpdir(), "slots-focus-"));
+  mkdirSync(path.join(dir, "api"));
+  writeFileSync(path.join(dir, "docker-compose.yml"), "services: {}\n");
+  writeFileSync(
+    path.join(dir, "slots.yaml"),
+    `name: focustest
+slotsDir: ${path.join(dir, "slots").replaceAll("\\", "/")}
+repos:
+  - name: api
+    path: ./api
+`,
+  );
+  config = loadConfig(path.join(dir, "slots.yaml"));
+});
+
+afterEach(async () => {
+  // a leftover forwarder of an earlier test would hold the next test's ports
+  await focusOff({ config }).catch(() => {});
+  for (const server of servers) server.close();
+  for (const child of children) child.kill("SIGKILL");
+  servers.length = 0;
+  children.length = 0;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("focus", () => {
+  it("forwards the slot's original port to the shifted one (live HTTP)", async () => {
+    const base = await freePort();
+    writeSlotModel(1, { web: base });
+    await httpOn(base + 100, "slot one\n");
+
+    await focus({ config }, 1);
+
+    expect(await fetchText(base)).toBe("slot one\n");
+    expect(await focusedSlot(config)).toBe(1);
+    const record = JSON.parse(readFileSync(focusFile(), "utf8")) as {
+      pid: number;
+      started: string;
+    };
+    expect(isProcessAlive(record.pid)).toBe(true);
+    expect(record.started).toBe(await processStartTime(record.pid));
+  });
+
+  it("switches focus between slots on the same port without touching the upstreams", async () => {
+    const base = await freePort();
+    writeSlotModel(1, { web: base });
+    writeSlotModel(2, { web: base });
+    await httpOn(base + 100, "slot one\n");
+    await httpOn(base + 200, "slot two\n");
+
+    await focus({ config }, 1);
+    expect(await fetchText(base)).toBe("slot one\n");
+
+    const start = Date.now();
+    await focus({ config }, 2);
+    const elapsed = Date.now() - start;
+    expect(await fetchText(base)).toBe("slot two\n");
+    // the spec asks for a fast switch; process spawn is the bulk of it — assert the
+    // mechanism stayed cheap rather than a fixed wall time under a loaded test host
+    expect(elapsed).toBeLessThan(5_000);
+    expect(await focusedSlot(config)).toBe(2);
+  });
+
+  it("focus --off releases the port and clears the record", async () => {
+    const base = await freePort();
+    writeSlotModel(1, { web: base });
+    await focus({ config }, 1);
+    const pid = (JSON.parse(readFileSync(focusFile(), "utf8")) as { pid: number }).pid;
+
+    await focusOff({ config });
+
+    expect(isProcessAlive(pid)).toBe(false);
+    expect(await focusedSlot(config)).toBeNull();
+    await expect(fetchText(base)).rejects.toThrow();
+    // the port is bindable again right away
+    await listen(base);
+  });
+
+  it("fails when the slot was never brought up", async () => {
+    await expect(focus({ config }, 2)).rejects.toThrow(/not brought up/);
+  });
+
+  it("fails cleanly when the canonical port is held by another program", async () => {
+    const base = await freePort();
+    writeSlotModel(1, { web: base });
+    await listen(base); // like the main stack still running on the base port
+
+    await expect(focus({ config }, 1)).rejects.toThrow(
+      new RegExp(`already in use[\\s\\S]*:${base}`),
+    );
+  });
+
+  it("replaces a stale record whose process is gone", async () => {
+    const base = await freePort();
+    writeSlotModel(1, { web: base });
+    mkdirSync(path.dirname(focusFile()), { recursive: true });
+    writeFileSync(focusFile(), JSON.stringify({ pid: 4_000_000, started: "gone", slot: 1 }));
+
+    await focus({ config }, 1);
+    expect(await focusedSlot(config)).toBe(1);
+  });
+
+  it("never kills a live pid whose start time does not match the record", async () => {
+    const base = await freePort();
+    writeSlotModel(1, { web: base });
+    // an unrelated live process holding the recorded pid, as after a pid reuse
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+    children.push(child);
+    mkdirSync(path.dirname(focusFile()), { recursive: true });
+    writeFileSync(
+      focusFile(),
+      JSON.stringify({ pid: child.pid, started: "not-its-start-time", slot: 1 }),
+    );
+
+    await focus({ config }, 1);
+
+    expect(isProcessAlive(child.pid as number)).toBe(true);
+    expect(await focusedSlot(config)).toBe(1);
+  });
+
+  it("releaseFocus frees the ports only when the slot being removed is focused", async () => {
+    const base = await freePort();
+    writeSlotModel(1, { web: base });
+    writeSlotModel(2, { web: base });
+    await httpOn(base + 100, "slot one\n");
+    await focus({ config }, 1);
+
+    await releaseFocus(config, 2); // a different slot: focus stays
+    expect(await fetchText(base)).toBe("slot one\n");
+
+    await releaseFocus(config, 1);
+    expect(await focusedSlot(config)).toBeNull();
+    await listen(base); // bindable again
+  });
+
+  it("echoes raw TCP bytes, not only HTTP", async () => {
+    const base = await freePort();
+    writeSlotModel(1, { web: base });
+    const echo = createServer((socket) => {
+      socket.on("error", () => {});
+      socket.pipe(socket);
+    });
+    servers.push(echo);
+    await bindServer(echo, base + 100);
+
+    await focus({ config }, 1);
+
+    const reply = await new Promise<string>((resolve, reject) => {
+      const socket = connect(base, "127.0.0.1");
+      socket.setEncoding("utf8");
+      socket.on("data", (data) => {
+        socket.destroy();
+        resolve(String(data));
+      });
+      socket.on("error", reject);
+      socket.write("ping-through-focus");
+    });
+    expect(reply).toBe("ping-through-focus");
+  });
+});
+
+describe("focusForwards", () => {
+  it("maps shifted published ports back to the base port", () => {
+    const model: ComposeModel = {
+      services: {
+        web: {
+          ports: [
+            { target: 80, published: "3100", protocol: "tcp" },
+            { target: 53, published: "5053", protocol: "udp" },
+            { target: 9000, published: "0", protocol: "tcp" },
+          ],
+        },
+      },
+    };
+    // slot 1 at portStep 100: only the fixed TCP port gets a forward
+    expect(focusForwards(model, 1, 100)).toEqual([
+      { service: "web", protocol: "tcp", hostIp: null, base: 3000, target: 3100 },
+    ]);
+  });
+});
