@@ -32,20 +32,13 @@ export function procStatStartTime(stat: string): string | null {
 }
 
 /**
- * An opaque start-time token for `pid`, or null when the process is gone or the time cannot be
- * read. A pid can be reused; the pid and this token together name one process.
+ * The token format versions without the Linux /proc read wrote: `ps -o lstart=` on POSIX,
+ * PowerShell on Windows. `watch.pid` records those versions left inside the slot folder
+ * must be verified against it — the /proc token never equals a `ps` timestamp for the
+ * same process.
  */
-export async function processStartTime(pid: number): Promise<string | null> {
+export async function legacyProcessStartTime(pid: number): Promise<string | null> {
   if (!Number.isInteger(pid) || pid <= 0) return null;
-  if (process.platform === "linux") {
-    // BusyBox ps has no lstart/-p, but every Linux has /proc
-    try {
-      const token = procStatStartTime(readFileSync(`/proc/${pid}/stat`, "utf8"));
-      if (token !== null) return token;
-    } catch {
-      // the process is gone, or /proc is not mounted: try ps below
-    }
-  }
   try {
     const out =
       process.platform === "win32"
@@ -63,6 +56,24 @@ export async function processStartTime(pid: number): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * An opaque start-time token for `pid`, or null when the process is gone or the time cannot be
+ * read. A pid can be reused; the pid and this token together name one process.
+ */
+export async function processStartTime(pid: number): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (process.platform === "linux") {
+    // BusyBox ps has no lstart/-p, but every Linux has /proc
+    try {
+      const token = procStatStartTime(readFileSync(`/proc/${pid}/stat`, "utf8"));
+      if (token !== null) return token;
+    } catch {
+      // the process is gone, or /proc is not mounted: try ps below
+    }
+  }
+  return legacyProcessStartTime(pid);
 }
 
 function lockOwner(file: string): number | null {

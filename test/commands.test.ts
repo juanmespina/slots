@@ -29,7 +29,7 @@ import {
   type CommandContext,
 } from "../src/commands.ts";
 import { loadConfig } from "../src/config.ts";
-import { processStartTime } from "../src/lock.ts";
+import { legacyProcessStartTime, processStartTime } from "../src/lock.ts";
 import { dockerAvailable } from "./docker.ts";
 
 // Error paths that fail before any container is started.
@@ -424,6 +424,25 @@ describe.skipIf(!dockerAvailable || process.platform === "win32")("down with a w
     } finally {
       child.kill();
     }
+  });
+
+  it("stops a watcher recorded by the old pid file inside the slot folder", async () => {
+    // versions before the move wrote <slot>/watch.pid with a `ps`-format token
+    const child = spawn("sleep", ["30"], { stdio: "ignore" });
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    mkdirSync(slotFolder(), { recursive: true });
+    writeFileSync(
+      path.join(slotFolder(), "watch.pid"),
+      JSON.stringify({
+        pid: child.pid,
+        started: await legacyProcessStartTime(child.pid as number),
+      }),
+    );
+
+    await down(context(), 1, false);
+
+    await exited;
+    expect(existsSync(slotFolder())).toBe(false);
   });
 
   it("keeps the pid file and the process when the watcher cannot be verified", async () => {

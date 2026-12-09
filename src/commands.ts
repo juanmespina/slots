@@ -35,7 +35,7 @@ import {
   serviceStates,
 } from "./docker.ts";
 import { SlotsError } from "./errors.ts";
-import { isProcessAlive, locked, processStartTime } from "./lock.ts";
+import { isProcessAlive, legacyProcessStartTime, locked, processStartTime } from "./lock.ts";
 import {
   assertPortsFree,
   assignedPort,
@@ -817,6 +817,15 @@ function neverBroughtUp(slot: number): SlotsError {
 // folder so a watcher that could not be verified stays tracked for a later run.
 const watchPidFile = (root: string) => `${root}.watch.pid`;
 
+// Every place a watcher may have recorded itself. Versions that wrote the record inside
+// the slot folder also wrote the `ps`/PowerShell start-time token, so each location is
+// probed with the format that wrote it — an upgrader's live watcher otherwise survives
+// `down` while its record is deleted with the folder.
+const watchPidFiles = (root: string) => [
+  { file: watchPidFile(root), probe: processStartTime },
+  { file: path.join(root, "watch.pid"), probe: legacyProcessStartTime },
+];
+
 // ponytail: watch takes no lock; it runs until Ctrl+C. It writes its pid so `down` can kill
 // the compose processes it would otherwise leave holding the slot folder (Windows keeps
 // them alive when only the parent dies).
@@ -873,46 +882,51 @@ function readWatchRecord(text: string): WatchRecord | null {
   }
 }
 
+// Kills `pid` and every process below it, so the `compose watch` children that would
+// keep holding the slot folder die with their parent.
+async function killWatchTree(pid: number): Promise<void> {
+  if (process.platform === "win32") {
+    await capture("taskkill", ["/PID", String(pid), "/T", "/F"]).catch(() => {});
+    return;
+  }
+  const killTree = async (target: number): Promise<void> => {
+    const out = await capture("pgrep", ["-P", String(target)]).catch(() => "");
+    for (const child of out.split("\n").filter(Boolean).map(Number)) await killTree(child);
+    try {
+      process.kill(target, "SIGTERM");
+    } catch {
+      // already gone
+    }
+  };
+  await killTree(pid);
+}
+
 // Kills the process a `slots watch` recorded and its children, then drops the pid file.
 // Only a process whose pid and start time both match the record is killed: after an abrupt
 // exit the OS may have given that pid to an unrelated program. When the identity probe
 // cannot run on a live process, the record is kept: deleting it would orphan the watcher.
 async function stopWatch(root: string): Promise<void> {
-  const file = watchPidFile(root);
-  let record: WatchRecord | null = null;
-  try {
-    record = readWatchRecord(await readFile(file, "utf8"));
-  } catch {
-    // no pid file: nothing was watching
-  }
-  const pid = record?.pid ?? 0;
-  // a junk value like -1 would signal whole process groups on POSIX, and pid is never this
-  // process
-  const alive = Number.isInteger(pid) && pid > 0 && pid !== process.pid && isProcessAlive(pid);
-  const started = alive ? await processStartTime(pid) : null;
-  if (alive && (!record?.started || started === null)) {
-    console.warn(
-      `could not verify that pid ${pid} in ${file} is a 'slots watch'; stop it yourself if it still runs`,
-    );
-    return;
-  }
-  if (alive && started !== null && started === record?.started) {
-    if (process.platform === "win32") {
-      await capture("taskkill", ["/PID", String(pid), "/T", "/F"]).catch(() => {});
-    } else {
-      const killTree = async (target: number): Promise<void> => {
-        const out = await capture("pgrep", ["-P", String(target)]).catch(() => "");
-        for (const child of out.split("\n").filter(Boolean).map(Number)) await killTree(child);
-        try {
-          process.kill(target, "SIGTERM");
-        } catch {
-          // already gone
-        }
-      };
-      await killTree(pid);
+  for (const { file, probe } of watchPidFiles(root)) {
+    let record: WatchRecord | null = null;
+    try {
+      record = readWatchRecord(await readFile(file, "utf8"));
+    } catch {
+      // no pid file: nothing was watching
     }
+    const pid = record?.pid ?? 0;
+    // a junk value like -1 would signal whole process groups on POSIX, and pid is never this
+    // process
+    const alive = Number.isInteger(pid) && pid > 0 && pid !== process.pid && isProcessAlive(pid);
+    const started = alive ? await probe(pid) : null;
+    if (alive && (!record?.started || started === null)) {
+      console.warn(
+        `could not verify that pid ${pid} in ${file} is a 'slots watch'; stop it yourself if it still runs`,
+      );
+      continue;
+    }
+    if (alive && started !== null && started === record?.started) await killWatchTree(pid);
+    await rm(file, { force: true });
   }
-  await rm(file, { force: true });
 }
 
 /** Stops the containers of slot `slot`; containers, volumes, clones and worktrees stay. */
