@@ -180,6 +180,58 @@ describe.skipIf(!dockerAvailable)("up", () => {
     }
   });
 
+  it("warns about a service.environment value holding a port the slot moves, never the value", async () => {
+    const base = await freePort();
+    writeFileSync(
+      path.join(dir, "docker-compose.yml"),
+      `services:\n  app:\n    image: busybox\n    command: ["sleep", "60"]\n    ports:\n      - "${base}:80"\n    environment:\n      APP_URL: "http://localhost:${base}/secret-token"\n      DSN: "postgres://u@db:5432/x"\n`,
+    );
+    const api = makeCheckout("wta");
+    const web = makeCheckout("wtw");
+    const stderr = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await up(context(), 1, { worktrees: [`api=${api}`, `web=${web}`] });
+      const warnings = stderr.mock.calls.flat().join(" ");
+      expect(warnings).toContain(
+        `service 'app': environment APP_URL contains port ${base}, which slot 1 publishes as ${base + 100}`,
+      );
+      expect(warnings).not.toContain("secret-token");
+      // a container-internal name keeps its port and does not warn
+      expect(warnings).not.toContain("DSN");
+    } finally {
+      stderr.mockRestore();
+      await down(context(), 1, true).catch(() => {});
+    }
+  });
+
+  it("does not warn when rewriteComposePorts rewrites the reference", async () => {
+    const base = await freePort();
+    writeFileSync(
+      path.join(dir, "docker-compose.yml"),
+      `services:\n  app:\n    image: busybox\n    command: ["sleep", "60"]\n    ports:\n      - "${base}:80"\n    environment: ["APP_URL=http://localhost:${base}"]\n`,
+    );
+    const api = makeCheckout("wta");
+    const web = makeCheckout("wtw");
+    const stderr = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await up(context("rewriteComposePorts: true\n"), 1, {
+        worktrees: [`api=${api}`, `web=${web}`],
+      });
+      expect(stderr.mock.calls.flat().join(" ")).not.toContain("APP_URL");
+      // the generated compose file holds the shifted value (docker compose config
+      // normalizes environment to a map whatever the declared form was)
+      const generated = JSON.parse(
+        readFileSync(path.join(slotFolder(), "compose.json"), "utf8"),
+      ) as { services: { app: { environment: Record<string, string> } } };
+      expect(generated.services.app.environment).toEqual({
+        APP_URL: `http://localhost:${base + 100}`,
+      });
+    } finally {
+      stderr.mockRestore();
+      await down(context(), 1, true).catch(() => {});
+    }
+  });
+
   it.each([0, 4, 1.5, Number.NaN])("rejects slot %s outside 1..maxSlots", async (slot) => {
     await expect(up(context(), slot, { branch: "feature/x" })).rejects.toThrow(/between 1 and 3/);
   });
@@ -215,6 +267,21 @@ function makeCheckout(name: string): string {
 }
 
 const slotFolder = () => path.join(dir, "slots", "unit", "1");
+
+// published ports must not collide with whatever the host is already running; the
+// slot shift adds up to 300, so probe a range that keeps the headroom under 65535
+async function freePort(): Promise<number> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const base = 24000 + Math.floor(Math.random() * 20000);
+    const probe = createServer();
+    const free = await new Promise<boolean>((resolve) => {
+      probe.once("error", () => resolve(false));
+      probe.listen(base, "127.0.0.1", () => probe.close(() => resolve(true)));
+    });
+    if (free) return base;
+  }
+  throw new Error("could not find a free port");
+}
 
 function writeState(repos: object): void {
   mkdirSync(slotFolder(), { recursive: true });

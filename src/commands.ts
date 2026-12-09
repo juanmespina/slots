@@ -6,15 +6,24 @@ import {
   asObject,
   buildReadAllowances,
   clonePaths,
+  environmentPortRefs,
   findSharedResources,
   isEphemeralPort,
   publishedPorts,
+  serviceRepos,
   toSlotCompose,
   type ComposeModel,
   type SlotRepo,
 } from "./compose.ts";
 import { loadConfig, type Config } from "./config.ts";
-import { copyEnvFiles, findPortReferences, renderTemplate, setEnvValues } from "./env.ts";
+import {
+  copyEnvFiles,
+  findPortReferences,
+  renderTemplate,
+  setEnvValues,
+  valuePortReferences,
+} from "./env.ts";
+import { focusedSlot, releaseFocus } from "./focus.ts";
 import { ensurePrerequisites } from "./preflight.ts";
 import { capture, shell, shellQuote, stream } from "./process.ts";
 import {
@@ -198,6 +207,69 @@ function warnShiftedPorts(
   }
 }
 
+// Keys of a service's environment whose value puts a shifted port behind a host-facing
+// address. Overrides (env.set for a worktree repo, services.<name>.env) shadow the compose
+// value, so a shadowed key is judged on the value that actually reaches the container.
+// Keys and ports only — a value may be a secret.
+function serviceEnvPortRefs(
+  name: string,
+  service: Record<string, unknown>,
+  ports: ReadonlySet<number>,
+  slotRepos: SlotRepo[],
+  serviceEnv: Record<string, Record<string, string>>,
+): { key: string; port: number }[] {
+  const overrides = new Map<string, string>();
+  for (const repo of serviceRepos(service, slotRepos)) {
+    for (const [key, value] of Object.entries(repo.environment ?? {})) {
+      overrides.set(key, value);
+    }
+  }
+  for (const [key, value] of Object.entries(serviceEnv[name] ?? {})) overrides.set(key, value);
+  const seen = new Set<string>();
+  const refs: { key: string; port: number }[] = [];
+  const add = (key: string, port: number) => {
+    if (seen.has(`${key}:${port}`)) return;
+    seen.add(`${key}:${port}`);
+    refs.push({ key, port });
+  };
+  for (const { key, port } of environmentPortRefs(
+    service.environment,
+    ports,
+    new Set(overrides.keys()),
+  )) {
+    add(key, port);
+  }
+  for (const [key, value] of overrides) {
+    for (const port of valuePortReferences(value, ports)) add(key, port);
+  }
+  return refs;
+}
+
+// The same shifted-port check as warnShiftedPorts, for service.environment instead of
+// copied env files. Skipped when rewriteComposePorts rewrites the references itself.
+function warnShiftedEnvPorts(
+  config: Config,
+  model: ComposeModel,
+  slot: number,
+  only: Set<string> | null,
+  slotRepos: SlotRepo[],
+  serviceEnv: Record<string, Record<string, string>>,
+): void {
+  const ports = new Set(
+    publishedPorts(model)
+      .filter((entry) => !only || only.has(entry.service))
+      .map((entry) => entry.port),
+  );
+  for (const [name, service] of Object.entries(model.services)) {
+    if (only && !only.has(name)) continue;
+    for (const { key, port } of serviceEnvPortRefs(name, service, ports, slotRepos, serviceEnv)) {
+      console.warn(
+        `service '${name}': environment ${key} contains port ${port}, which slot ${slot} publishes as ${port + slot * config.portStep}; set services.${name}.env or rewriteComposePorts in slots.yaml`,
+      );
+    }
+  }
+}
+
 export const up = locked(upUnlocked);
 
 async function upUnlocked(
@@ -333,6 +405,47 @@ async function upUnlocked(
         ...(environment ? { environment } : {}),
       };
     });
+    // services.<name>.env, rendered for this slot like env.set values are
+    const serviceEnv = Object.fromEntries(
+      Object.entries(config.services).flatMap(([name, service]) =>
+        Object.keys(service.env).length === 0
+          ? []
+          : [
+              [
+                name,
+                Object.fromEntries(
+                  Object.entries(service.env).map(([key, value]) => [
+                    key,
+                    renderTemplate(value, templates),
+                  ]),
+                ),
+              ],
+            ],
+      ),
+    );
+    if (config.rewriteComposePorts) {
+      const ports = new Set(
+        publishedPorts(model)
+          .filter((entry) => !starting || starting.has(entry.service))
+          .map((entry) => entry.port),
+      );
+      for (const [name, service] of Object.entries(model.services)) {
+        if (starting && !starting.has(name)) continue;
+        for (const { key, port } of serviceEnvPortRefs(
+          name,
+          service,
+          ports,
+          slotRepos,
+          serviceEnv,
+        )) {
+          console.log(
+            `service '${name}': rewrote environment ${key} port ${port} -> ${port + slot * config.portStep}`,
+          );
+        }
+      }
+    } else {
+      warnShiftedEnvPorts(config, model, slot, starting, slotRepos, serviceEnv);
+    }
     const slotModel = toSlotCompose(model, {
       projectName: slotPaths.project,
       slot,
@@ -345,10 +458,14 @@ async function upUnlocked(
           s.memory === undefined ? [] : [[name, s.memory]],
         ),
       ),
+      serviceEnvironment: serviceEnv,
+      rewriteEnvPorts: config.rewriteComposePorts,
     });
     assertCloneLinksSafe(slotModel, slotRepos);
     await writePrivateFile(slotPaths.composeFile, JSON.stringify(slotModel, null, 2) + "\n");
-    await capture(...compose(slotPaths.project, slotPaths.composeFile, ["config", "--quiet"]));
+    await capture(
+      ...compose(slotPaths.project, [slotPaths.composeFile], ["config", "--quiet"], config),
+    );
     // checked again on the final model: a program may have bound the port during the clones
     await assertPortsFree(slotModel, notRunning(await serviceStates(slotPaths.project)));
 
@@ -376,13 +493,18 @@ async function upUnlocked(
       // slots.yaml is trusted input, so the entitlement check is disabled for those builds
       const bakeOff = buildReadAllowances(slotModel).length > 0;
       await stream(
-        ...compose(slotPaths.project, slotPaths.composeFile, ["up", "-d", "--build", ...services]),
+        ...compose(
+          slotPaths.project,
+          [slotPaths.composeFile],
+          ["up", "-d", "--build", ...services],
+          config,
+        ),
         { cwd: slotPaths.root, ...(bakeOff ? { env: BAKE_ENTITLEMENTS_OFF } : {}) },
       );
 
       const noWait = waitExclusions(config);
-      await waitUntilHealthy(slotPaths, slotModel, starting, noWait);
-      await warnUnhealthy(slotPaths, noWait);
+      await waitUntilHealthy(slotPaths, slotModel, starting, noWait, config);
+      await warnUnhealthy(slotPaths, noWait, config);
     } catch (error) {
       console.log(`\nslot ${slot} did not come up. Its folders and ports:`);
       for (const [name, dir] of Object.entries(slotPaths.repoDirs))
@@ -498,20 +620,29 @@ async function waitUntilHealthy(
   model: ComposeModel,
   only: Set<string> | null,
   skip: ReadonlySet<string> = new Set(),
+  config: Config,
 ): Promise<void> {
   const names = servicesWithHealthcheck(model).filter(
     (name) => (!only || only.has(name)) && !skip.has(name),
   );
   if (names.length === 0) return;
   await stream(
-    ...compose(slotPaths.project, slotPaths.composeFile, [
-      "up",
-      "--wait",
-      "--no-deps",
-      "--no-recreate",
-      "--no-build",
-      ...names,
-    ]),
+    ...compose(
+      slotPaths.project,
+      [slotPaths.composeFile],
+      [
+        "up",
+        "--wait",
+        "--no-deps",
+        "--no-recreate",
+        "--no-build",
+        // --wait-timeout is whole seconds; a stuck container fails instead of hanging
+        "--wait-timeout",
+        String(config.waitTimeoutSeconds),
+        ...names,
+      ],
+      config,
+    ),
     { cwd: slotPaths.root },
   );
 }
@@ -528,14 +659,16 @@ const waitExclusions = (config: Config) =>
 async function warnUnhealthy(
   slotPaths: ReturnType<typeof paths>,
   skip: ReadonlySet<string>,
+  config: Config,
 ): Promise<void> {
   if (skip.size === 0) return;
   const out = await capture(
-    ...compose(slotPaths.project, slotPaths.composeFile, [
-      "ps",
-      "--format",
-      "{{.Service}} {{.Health}}",
-    ]),
+    ...compose(
+      slotPaths.project,
+      [slotPaths.composeFile],
+      ["ps", "--format", "{{.Service}} {{.Health}}"],
+      config,
+    ),
   );
   const health = new Map(
     out
@@ -730,6 +863,8 @@ async function downUnlocked(context: CommandContext, slot: number, force: boolea
   }
 
   await printLosses(config, slotPaths, state);
+  // past the point of refusal: a focused slot that goes away releases the base ports
+  await releaseFocus(config, slot);
 
   const templates = templateContext(config, slot, slotPaths.repoDirs);
   // no slot folder means nothing was brought up: the hooks' cwd would not exist
@@ -744,7 +879,7 @@ async function downUnlocked(context: CommandContext, slot: number, force: boolea
 
   const downArgs = ["down", "--volumes", "--remove-orphans"];
   if (existsSync(slotPaths.composeFile)) {
-    await stream(...compose(slotPaths.project, slotPaths.composeFile, downArgs));
+    await stream(...compose(slotPaths.project, [slotPaths.composeFile], downArgs, config));
   } else {
     await stream("docker", ["compose", "-p", slotPaths.project, ...downArgs]);
   }
@@ -856,7 +991,12 @@ export async function watch(context: CommandContext, slot: number): Promise<void
   process.once("SIGTERM", onSignal);
   try {
     await stream(
-      ...compose(slotPaths.project, slotPaths.composeFile, ["watch", "--no-up", ...created]),
+      ...compose(
+        slotPaths.project,
+        [slotPaths.composeFile],
+        ["watch", "--no-up", ...created],
+        context.config,
+      ),
       { cwd: slotPaths.root, ...(bakeOff ? { env: BAKE_ENTITLEMENTS_OFF } : {}) },
     );
   } finally {
@@ -936,7 +1076,7 @@ async function stopUnlocked(context: CommandContext, slot: number): Promise<void
   const slotPaths = paths(context.config, slot, null);
   if (!existsSync(slotPaths.composeFile)) throw neverBroughtUp(slot);
   await ensurePrerequisites();
-  await stream(...compose(slotPaths.project, slotPaths.composeFile, ["stop"]), {
+  await stream(...compose(slotPaths.project, [slotPaths.composeFile], ["stop"], context.config), {
     cwd: slotPaths.root,
   });
 }
@@ -965,13 +1105,13 @@ async function startUnlocked(context: CommandContext, slot: number): Promise<voi
       .map(([name]) => name),
   );
   await assertPortsFree(model, stopped);
-  await stream(...compose(slotPaths.project, slotPaths.composeFile, ["start"]), {
+  await stream(...compose(slotPaths.project, [slotPaths.composeFile], ["start"], context.config), {
     cwd: slotPaths.root,
   });
   // wait only on services with a container: --wait would create the others
   const noWait = waitExclusions(context.config);
-  await waitUntilHealthy(slotPaths, model, new Set(states.keys()), noWait);
-  await warnUnhealthy(slotPaths, noWait);
+  await waitUntilHealthy(slotPaths, model, new Set(states.keys()), noWait, context.config);
+  await warnUnhealthy(slotPaths, noWait, context.config);
 }
 
 interface ComposeProject {
@@ -1030,6 +1170,7 @@ export async function ls(context: CommandContext): Promise<void> {
   const status = new Map(projects.map((project) => [project.Name, project.Status]));
 
   const base = path.join(config.slotsDir, config.name);
+  const focused = await focusedSlot(config);
   const folders = existsSync(base) ? await readdir(base) : [];
   const slots = folders
     .filter((folder) => /^\d+$/.test(folder))
@@ -1050,7 +1191,9 @@ export async function ls(context: CommandContext): Promise<void> {
     }
     const slotPaths = paths(config, slot, state);
     const missing = existsSync(slotPaths.composeFile) ? "not running" : "not brought up";
-    console.log(`slot ${slot}  ${status.get(slotPaths.project) ?? missing}`);
+    console.log(
+      `slot ${slot}  ${status.get(slotPaths.project) ?? missing}${focused === slot ? "  (focused)" : ""}`,
+    );
     for (const line of await Promise.all(
       Object.entries(slotPaths.repoDirs).map(async ([name, dir]) =>
         worktreeOf(state, name)

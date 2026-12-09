@@ -199,6 +199,32 @@ export async function copyEnvFiles(source: string, dest: string, files: string[]
 const HOST_PORT = /(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal):(\d+)/g;
 
 /**
+ * The ports of `ports` that `value` puts behind a host-facing address (`localhost:3000`),
+ * once each. Works on a single env value: env files use findPortReferences instead.
+ */
+export function valuePortReferences(value: string, ports: ReadonlySet<number>): number[] {
+  const found = new Set<number>();
+  for (const match of value.matchAll(HOST_PORT)) {
+    const port = Number(match[1]);
+    if (ports.has(port)) found.add(port);
+  }
+  return [...found];
+}
+
+/**
+ * Moves the host-facing port references of `value` that are in `ports` by `offset`
+ * (`localhost:3000` -> `localhost:3200` for slot 2 at portStep 100). Other ports and
+ * container-internal addresses are kept.
+ */
+export function shiftValuePorts(value: string, ports: ReadonlySet<number>, offset: number): string {
+  return value.replace(HOST_PORT, (match, port: string) =>
+    ports.has(Number(port))
+      ? match.slice(0, match.length - port.length) + String(Number(port) + offset)
+      : match,
+  );
+}
+
+/**
  * The keys of KEY=value lines in `text` whose value holds one of `ports` behind a
  * host-facing address (`localhost:3000`, `0.0.0.0:5432`), once per key and port. Keys in
  * `skip` are ignored. Only key names and ports are returned, never values, so callers can

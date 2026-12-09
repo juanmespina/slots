@@ -28,9 +28,32 @@ const memoryLimit = z
   .regex(/^\d+(\.\d+)?[kmgt]?b?$/i, "memory must look like 512m or 2g")
   .optional();
 
+// a single file or an ordered list, merged by Compose in the order given
+const fileOrFiles = z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]);
+
+// the files Compose loads when `compose:` is not set, in preference order, and the
+// override files it merges on top of each base name
+const COMPOSE_BASE_NAMES = [
+  "compose.yaml",
+  "compose.yml",
+  "docker-compose.yaml",
+  "docker-compose.yml",
+];
+
+// a duration the compose --wait-timeout flag accepts, in whole units (120s, 2m, 1h)
+const duration = z
+  .string()
+  .regex(/^\d+[smh]$/, "must look like 120s, 5m or 1h")
+  .default("120s");
+
 const configSchema = z.strictObject({
   name: identifier,
-  compose: z.string().min(1).default("./docker-compose.yml"),
+  compose: fileOrFiles.optional(),
+  profiles: z.array(z.string().min(1)).default([]),
+  envFile: fileOrFiles.default([]),
+  waitTimeout: duration,
+  // rewrites host-facing port references in service environment for the slot's ports
+  rewriteComposePorts: z.boolean().default(false),
   maxSlots: z.number().int().min(1).max(99).default(3),
   memory: memoryLimit,
   portStep: z.number().int().min(1).default(100),
@@ -43,13 +66,15 @@ const configSchema = z.strictObject({
     })
     .prefault({}),
   // wait: false skips compose's health wait for a service that stays unhealthy on purpose;
-  // memory overrides the top-level memory limit for that service
+  // memory overrides the top-level memory limit for that service; env sets environment
+  // values on that service ({slot}, {port:N} and {dir:repo} templates are rendered)
   services: z
     .record(
       z.string(),
       z.strictObject({
         wait: z.boolean().default(true),
         memory: memoryLimit,
+        env: z.record(z.string(), z.string()).default({}),
       }),
     )
     .prefault({}),
@@ -75,14 +100,25 @@ export interface Config {
   /** Absolute path of the slots.yaml that was loaded. */
   file: string;
   name: string;
-  composeFile: string;
+  /** Every compose file to merge, in -f order, absolute. */
+  composeFiles: string[];
+  /** Compose profiles to enable, passed as --profile to every compose call. */
+  profiles: string[];
+  /** --env-file paths for `compose config`/`up`/`start`, absolute. */
+  envFiles: string[];
+  /** `waitTimeout` rendered for `compose up --wait-timeout`, in seconds. */
+  waitTimeoutSeconds: number;
+  rewriteComposePorts: boolean;
   maxSlots: number;
   portStep: number;
   slotsDir: string;
   repos: RepoConfig[];
   hooks: { onUp: string[]; onDown: string[] };
   memory?: string | undefined;
-  services: Record<string, { wait: boolean; memory?: string | undefined }>;
+  services: Record<
+    string,
+    { wait: boolean; memory?: string | undefined; env: Record<string, string> }
+  >;
   volumes: { copy: string[] | true; from?: string };
 }
 
@@ -94,6 +130,14 @@ export function expandHome(p: string, home: string): string {
   if (p === "~") return home;
   if (p.startsWith("~/") || p.startsWith("~\\")) return path.join(home, p.slice(2));
   return p;
+}
+
+function isFile(target: string): boolean {
+  try {
+    return statSync(target).isFile();
+  } catch {
+    return false;
+  }
 }
 
 function requireKind(target: string, kind: "file" | "directory", field: string): void {
@@ -154,13 +198,45 @@ export function loadConfig(file: string, home: string = homedir()): Config {
     return { ...repo, path: repoPath };
   });
 
-  const composeFile = resolveFromConfig(data.compose);
-  requireKind(composeFile, "file", "compose");
+  const asFiles = (value: string | string[]): string[] =>
+    (Array.isArray(value) ? value : [value]).map(resolveFromConfig);
+
+  let composeFiles: string[];
+  if (data.compose === undefined) {
+    // like `docker compose` without -f: the first base name plus its override companions
+    const base = COMPOSE_BASE_NAMES.map((name) => path.join(configDir, name)).find((file) =>
+      isFile(file),
+    );
+    if (base === undefined) {
+      throw new ConfigError(
+        `compose: no compose file found in ${configDir} (looked for ${COMPOSE_BASE_NAMES.join(", ")})`,
+      );
+    }
+    const prefix = path.basename(base).startsWith("docker-compose") ? "docker-compose" : "compose";
+    const overrides = [`${prefix}.override.yaml`, `${prefix}.override.yml`]
+      .map((name) => path.join(configDir, name))
+      .filter(isFile);
+    composeFiles = [base, ...overrides];
+  } else {
+    // an explicit list disables auto-detection, exactly like -f does for Compose
+    composeFiles = asFiles(data.compose);
+    for (const file of composeFiles) requireKind(file, "file", "compose");
+  }
+
+  const envFiles = asFiles(data.envFile);
+  for (const file of envFiles) requireKind(file, "file", "envFile");
+
+  const timeoutMatch = /^(\d+)([smh])$/.exec(data.waitTimeout) as RegExpExecArray;
+  const unitSeconds = { s: 1, m: 60, h: 3600 }[timeoutMatch[2] as "s" | "m" | "h"];
 
   return {
     file: absoluteFile,
     name: data.name,
-    composeFile,
+    composeFiles,
+    profiles: data.profiles,
+    envFiles,
+    waitTimeoutSeconds: Number(timeoutMatch[1]) * unitSeconds,
+    rewriteComposePorts: data.rewriteComposePorts,
     maxSlots: data.maxSlots,
     portStep: data.portStep,
     slotsDir: resolveFromConfig(data.slotsDir),

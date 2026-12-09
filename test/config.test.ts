@@ -38,7 +38,11 @@ describe("loadConfig", () => {
       name: "demo",
       maxSlots: 3,
       portStep: 100,
-      composeFile: path.join(dir, "docker-compose.yml"),
+      composeFiles: [path.join(dir, "docker-compose.yml")],
+      profiles: [],
+      envFiles: [],
+      waitTimeoutSeconds: 120,
+      rewriteComposePorts: false,
       slotsDir: path.join(home, ".slots"),
       hooks: { onUp: [], onDown: [] },
     });
@@ -102,7 +106,7 @@ hooks: { onUp: ["echo {slot}"] }
       home,
     );
     expect(config.memory).toBe("2g");
-    expect(config.services["api"]).toEqual({ wait: false, memory: "4g" });
+    expect(config.services["api"]).toEqual({ wait: false, memory: "4g", env: {} });
   });
 
   it("rejects a memory value that does not look like a docker size", () => {
@@ -156,6 +160,100 @@ hooks: { onUp: ["echo {slot}"] }
   it("fails when the compose file does not exist", () => {
     const file = writeConfig(minimal + "compose: ./other.yml\n");
     expect(() => loadConfig(file, home)).toThrow(/compose: file not found/);
+  });
+
+  it("auto-detects the compose file and its override when compose is omitted", () => {
+    writeFileSync(path.join(dir, "docker-compose.override.yml"), "services: {}\n");
+    // a mismatched companion name is not merged: overrides pair with their base prefix
+    writeFileSync(path.join(dir, "compose.override.yml"), "services: {}\n");
+    const config = loadConfig(writeConfig(minimal), home);
+    expect(config.composeFiles).toEqual([
+      path.join(dir, "docker-compose.yml"),
+      path.join(dir, "docker-compose.override.yml"),
+    ]);
+  });
+
+  it("prefers compose.yaml over docker-compose.yml on auto-detect", () => {
+    writeFileSync(path.join(dir, "compose.yaml"), "services: {}\n");
+    writeFileSync(path.join(dir, "compose.override.yml"), "services: {}\n");
+    writeFileSync(path.join(dir, "docker-compose.override.yml"), "services: {}\n");
+    const config = loadConfig(writeConfig(minimal), home);
+    expect(config.composeFiles).toEqual([
+      path.join(dir, "compose.yaml"),
+      path.join(dir, "compose.override.yml"),
+    ]);
+  });
+
+  it("fails naming the candidates when no compose file exists at all", () => {
+    rmSync(path.join(dir, "docker-compose.yml"));
+    expect(() => loadConfig(writeConfig(minimal), home)).toThrow(
+      /no compose file found.*docker-compose\.yml/s,
+    );
+  });
+
+  it("accepts compose as an ordered file list and checks each entry", () => {
+    writeFileSync(path.join(dir, "extra.yml"), "services: {}\n");
+    const file = writeConfig(minimal + "compose: [./docker-compose.yml, ./extra.yml]\n");
+    expect(loadConfig(file, home).composeFiles).toEqual([
+      path.join(dir, "docker-compose.yml"),
+      path.join(dir, "extra.yml"),
+    ]);
+    // an explicit list disables auto-detection of the override companions
+    writeFileSync(path.join(dir, "compose.override.yml"), "services: {}\n");
+    expect(loadConfig(file, home).composeFiles).toHaveLength(2);
+
+    const missing = writeConfig(minimal + "compose: [./docker-compose.yml, ./nope.yml]\n");
+    expect(() => loadConfig(missing, home)).toThrow(/compose: file not found/);
+    expect(() => loadConfig(writeConfig(minimal + "compose: []\n"), home)).toThrow(/compose: /);
+  });
+
+  it("parses profiles, envFile, waitTimeout and rewriteComposePorts", () => {
+    writeFileSync(path.join(dir, "stack.env"), "X=1\n");
+    writeFileSync(path.join(dir, "local.env"), "Y=2\n");
+    const config = loadConfig(
+      writeConfig(
+        minimal +
+          "profiles: [tools, debug]\n" +
+          "envFile: [./stack.env, ./local.env]\n" +
+          "waitTimeout: 2m\n" +
+          "rewriteComposePorts: true\n",
+      ),
+      home,
+    );
+    expect(config.profiles).toEqual(["tools", "debug"]);
+    expect(config.envFiles).toEqual([path.join(dir, "stack.env"), path.join(dir, "local.env")]);
+    expect(config.waitTimeoutSeconds).toBe(120);
+    expect(config.rewriteComposePorts).toBe(true);
+  });
+
+  it("accepts a single envFile string and validates the file exists", () => {
+    writeFileSync(path.join(dir, "stack.env"), "X=1\n");
+    const file = writeConfig(minimal + "envFile: ./stack.env\n");
+    expect(loadConfig(file, home).envFiles).toEqual([path.join(dir, "stack.env")]);
+    expect(() => loadConfig(writeConfig(minimal + "envFile: ./nope.env\n"), home)).toThrow(
+      /envFile: file not found/,
+    );
+  });
+
+  it("rejects a waitTimeout that is not a whole-unit duration", () => {
+    for (const value of ["120", "1.5s", "soon"]) {
+      expect(() => loadConfig(writeConfig(minimal + `waitTimeout: ${value}\n`), home)).toThrow(
+        /waitTimeout/,
+      );
+    }
+    expect(loadConfig(writeConfig(minimal + "waitTimeout: 1h\n"), home).waitTimeoutSeconds).toBe(
+      3600,
+    );
+  });
+
+  it("parses services.<name>.env overrides", () => {
+    const config = loadConfig(
+      writeConfig(
+        minimal + 'services: { api: { env: { APP_URL: "http://localhost:{port:3000}" } } }\n',
+      ),
+      home,
+    );
+    expect(config.services["api"]?.env).toEqual({ APP_URL: "http://localhost:{port:3000}" });
   });
 
   it("fails on duplicate repo names", () => {

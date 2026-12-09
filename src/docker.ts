@@ -6,15 +6,51 @@ import { SlotsError } from "./errors.ts";
 import { capture } from "./process.ts";
 
 export const BAKE_ENTITLEMENTS_OFF = { ...process.env, BUILDX_BAKE_ENTITLEMENTS_FS: "0" };
-export function compose(project: string, composeFile: string, args: string[]): [string, string[]] {
-  return ["docker", ["compose", "-p", project, "-f", composeFile, ...args]];
+
+// profiles and envFiles are top-level Compose flags: they go before the subcommand
+export interface ComposeFlags {
+  profiles?: readonly string[];
+  envFiles?: readonly string[];
+}
+
+function flagArgs(flags: ComposeFlags): string[] {
+  return [
+    ...(flags.profiles ?? []).flatMap((profile) => ["--profile", profile]),
+    ...(flags.envFiles ?? []).flatMap((file) => ["--env-file", file]),
+  ];
+}
+
+export function compose(
+  project: string,
+  composeFiles: string[],
+  args: string[],
+  flags: ComposeFlags = {},
+): [string, string[]] {
+  return [
+    "docker",
+    [
+      "compose",
+      "-p",
+      project,
+      ...composeFiles.flatMap((file) => ["-f", file]),
+      ...flagArgs(flags),
+      ...args,
+    ],
+  ];
 }
 
 export async function mainComposeModel(config: Config): Promise<ComposeModel> {
   const out = await capture(
     "docker",
-    ["compose", "-f", config.composeFile, "config", "--format", "json"],
-    { cwd: path.dirname(config.composeFile) },
+    [
+      "compose",
+      ...config.composeFiles.flatMap((file) => ["-f", file]),
+      ...flagArgs(config),
+      "config",
+      "--format",
+      "json",
+    ],
+    { cwd: path.dirname(config.composeFiles[0] as string) },
   );
   return JSON.parse(out) as ComposeModel;
 }
