@@ -2,6 +2,7 @@ import { execFile, execFileSync, execSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:net";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -13,7 +14,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -40,12 +41,17 @@ interface Result {
   stderr: string;
 }
 
-function run(command: string, args: string[], cwd?: string): Promise<Result> {
+function run(
+  command: string,
+  args: string[],
+  cwd?: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<Result> {
   return new Promise((resolve) => {
     execFile(
       command,
       args,
-      { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+      { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, env },
       (error, stdout, stderr) => {
         const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
         resolve({ code, stdout, stderr });
@@ -104,8 +110,21 @@ async function pickPorts(): Promise<void> {
   throw new Error("could not find free ports");
 }
 
-function containers(slot: number, service?: string, all = false): string[] {
-  const filters = ["--filter", `label=com.docker.compose.project=${projectOf(slot)}`];
+// The init test's api and db: 8 consecutive stride-100 ports, api = base, db = base + 400.
+async function pickInitPorts(target: { api: number; db: number }): Promise<void> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const base = 20000 + Math.floor(Math.random() * 8000) * 3;
+    const needed = [...Array(8).keys()].map((i) => base + i * 100);
+    if ((await Promise.all(needed.map(isFree))).every(Boolean)) {
+      Object.assign(target, { api: base, db: base + 400 });
+      return;
+    }
+  }
+  throw new Error("could not find free ports");
+}
+
+function containersIn(project: string, service?: string, all = false): string[] {
+  const filters = ["--filter", `label=com.docker.compose.project=${project}`];
   if (service) filters.push("--filter", `label=com.docker.compose.service=${service}`);
   const out = execFileSync(
     "docker",
@@ -114,6 +133,9 @@ function containers(slot: number, service?: string, all = false): string[] {
   );
   return out.split("\n").filter(Boolean);
 }
+
+const containers = (slot: number, service?: string, all = false) =>
+  containersIn(projectOf(slot), service, all);
 
 const volumes = (slot: number) =>
   execFileSync(
@@ -974,5 +996,81 @@ describe("slots focus", () => {
     await expect(fetch(`http://127.0.0.1:${ports.web}/`)).rejects.toThrow();
     git(path.join(slotsDir, id, "1", "web"), "checkout", "--", "site/index.html");
     await ok(slots("down", "1"));
+  });
+});
+
+describe("slots init on a fresh single-repo project", () => {
+  const initName = `${id}-sr`;
+  const initDir = () => path.join(tmp, "single-repo");
+  const initHome = () => path.join(tmp, "init-home");
+  const initConfig = () => path.join(initDir(), "slots.yaml");
+  const initPorts = { api: 0, db: 0 };
+  // HOME/USERPROFILE redirect the default ~/.slots; DOCKER_CONFIG keeps the login
+  const initEnv = () => ({
+    ...process.env,
+    HOME: initHome(),
+    USERPROFILE: initHome(),
+    DOCKER_CONFIG: path.join(homedir(), ".docker"),
+  });
+  const initSlots = (...args: string[]) =>
+    run("node", [cli, ...args, "--config", initConfig()], initDir(), initEnv());
+  const initClone = (slot: number) =>
+    path.join(initHome(), ".slots", initName, String(slot), "single-repo");
+
+  afterAll(async () => {
+    for (const slot of [1, 2]) {
+      await initSlots("down", String(slot), "--force");
+      await run(
+        "docker",
+        ["compose", "-p", `${initName}-slot${slot}`, "down", "-v"],
+        initDir(),
+        initEnv(),
+      );
+    }
+  });
+
+  it("generates a slots.yaml that brings up two slots without edits", async () => {
+    cpSync(path.join(repoRoot, "examples", "single-repo"), initDir(), { recursive: true });
+    mkdirSync(initHome(), { recursive: true });
+    await pickInitPorts(initPorts);
+
+    let compose = readFileSync(path.join(initDir(), "compose.yaml"), "utf8");
+    compose = replaceAll(compose, "name: single-repo", `name: ${initName}`);
+    compose = replaceAll(compose, '"3000:3000"', `"${initPorts.api}:3000"`);
+    compose = replaceAll(compose, '"5432:5432"', `"${initPorts.db}:5432"`);
+    writeFileSync(path.join(initDir(), "compose.yaml"), compose);
+    writeFileSync(path.join(initDir(), ".env"), `API_URL=http://localhost:${initPorts.api}\n`);
+    git(initDir(), "init", "-b", "main");
+    git(initDir(), "add", ".");
+    git(initDir(), "commit", "-m", "initial");
+
+    const init = await initSlots("init");
+
+    expect(init.code, describeResult(init)).toBe(0);
+    const yaml = readFileSync(initConfig(), "utf8");
+    expect(yaml).toContain(`name: "${initName}"`);
+    expect(yaml).toContain('branchFrom: "main"');
+    expect(yaml).toContain('copy: [".env"]');
+    expect(yaml).toContain(`{port:${initPorts.api}}`);
+
+    const [one, two] = await Promise.all([
+      initSlots("up", "1", "--branch", "feat-a"),
+      initSlots("up", "2", "--branch", "feat-b"),
+    ]);
+    expect(one.code, describeResult(one)).toBe(0);
+    expect(two.code, describeResult(two)).toBe(0);
+    expect(containersIn(`${initName}-slot1`)).toHaveLength(2);
+    expect(containersIn(`${initName}-slot2`)).toHaveLength(2);
+
+    writeFileSync(path.join(initClone(1), "app", "message.txt"), "one");
+    writeFileSync(path.join(initClone(2), "app", "message.txt"), "two");
+
+    // each slot serves its own copy, and env.set moved API_URL to the slot's port
+    expect(await fetchText(initPorts.api + 100)).toBe(
+      `one (API_URL=http://localhost:${initPorts.api + 100})\n`,
+    );
+    expect(await fetchText(initPorts.api + 200)).toBe(
+      `two (API_URL=http://localhost:${initPorts.api + 200})\n`,
+    );
   });
 });

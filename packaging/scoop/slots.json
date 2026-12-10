@@ -1,11 +1,12 @@
 {
-  "version": "0.1.0",
+  "version": "__VERSION__",
   "description": "Isolated parallel copies of a multi-repo Docker Compose project",
   "homepage": "https://github.com/juanmespina/slots",
   "license": "Apache-2.0",
   "depends": "nodejs-lts",
-  "url": "https://github.com/juanmespina/slots/releases/download/v0.1.0/slots-0.1.0.tgz",
-  "hash": "REPLACE_WITH_SHA256_OF_THE_TARBALL",
+  "notes": "Requires Node.js 24 or newer (satisfied by the nodejs-lts package).",
+  "url": "https://github.com/juanmespina/slots/releases/download/v__VERSION__/slots-__VERSION__.tgz",
+  "hash": "__SHA256__",
   "extract_dir": "package",
   "installer": {
     "script": [
