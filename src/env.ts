@@ -198,6 +198,11 @@ export async function copyEnvFiles(source: string, dest: string, files: string[]
 // postgres://u@db:5432/x) keep their port, so only these warn correctly
 const HOST_PORT = /(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal):(\d+)/g;
 
+// The subset of HOST_PORT that is a connect target rather than a listen address:
+// `0.0.0.0` means "every interface", so `LISTEN_ADDR=0.0.0.0:3000` must keep its port
+// (it is the container port, not the published one). Warnings still cover it.
+const SHIFTABLE_HOST_PORT = /(?:localhost|127\.0\.0\.1|\[::1\]|host\.docker\.internal):(\d+)/g;
+
 /**
  * The ports of `ports` that `value` puts behind a host-facing address (`localhost:3000`),
  * once each. Works on a single env value: env files use findPortReferences instead.
@@ -211,13 +216,23 @@ export function valuePortReferences(value: string, ports: ReadonlySet<number>): 
   return [...found];
 }
 
+/** Like valuePortReferences but only for addresses shiftValuePorts would move. */
+export function shiftablePortReferences(value: string, ports: ReadonlySet<number>): number[] {
+  const found = new Set<number>();
+  for (const match of value.matchAll(SHIFTABLE_HOST_PORT)) {
+    const port = Number(match[1]);
+    if (ports.has(port)) found.add(port);
+  }
+  return [...found];
+}
+
 /**
  * Moves the host-facing port references of `value` that are in `ports` by `offset`
- * (`localhost:3000` -> `localhost:3200` for slot 2 at portStep 100). Other ports and
- * container-internal addresses are kept.
+ * (`localhost:3000` -> `localhost:3200` for slot 2 at portStep 100). Wildcard listen
+ * addresses (`0.0.0.0:3000`), other ports and container-internal addresses are kept.
  */
 export function shiftValuePorts(value: string, ports: ReadonlySet<number>, offset: number): string {
-  return value.replace(HOST_PORT, (match, port: string) =>
+  return value.replace(SHIFTABLE_HOST_PORT, (match, port: string) =>
     ports.has(Number(port))
       ? match.slice(0, match.length - port.length) + String(Number(port) + offset)
       : match,

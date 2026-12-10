@@ -811,11 +811,13 @@ describe("service environment and shifted ports", () => {
     });
   });
 
-  it("rewrites KEY=value list entries and leaves bare keys alone", () => {
+  it("rewrites KEY=value list entries and leaves bare keys and wildcards alone", () => {
     const model = envModel([
       "APP_URL=http://localhost:3000",
       "HOST_DOCKER=http://host.docker.internal:5432/x",
       "V6=http://[::1]:3000",
+      // a wildcard is a listen address, not a URL: its port is the container's own and
+      // moving it would leave the app listening where nothing publishes
       "WILDCARD=http://0.0.0.0:3000",
       "PASSTHROUGH",
       "LONGER=localhost:30001",
@@ -825,10 +827,28 @@ describe("service environment and shifted ports", () => {
       "APP_URL=http://localhost:3200",
       "HOST_DOCKER=http://host.docker.internal:5632/x",
       "V6=http://[::1]:3200",
-      "WILDCARD=http://0.0.0.0:3200",
+      "WILDCARD=http://0.0.0.0:3000",
       "PASSTHROUGH",
       "LONGER=localhost:30001",
     ]);
+  });
+
+  it("keeps services.<name>.env values as written when rewriting", () => {
+    const model = envModel({ APP_URL: "http://localhost:3000", KEEP: "1" });
+    const result = toSlotCompose(
+      model,
+      options({
+        repos: [],
+        rewriteEnvPorts: true,
+        // an explicit value is authoritative: pinning the base port is the point of
+        // writing it (e.g. the URL a `slots focus` forwarder answers on)
+        serviceEnvironment: { web: { APP_URL: "http://localhost:3000" } },
+      }),
+    );
+    expect(service(result, "web").environment).toEqual({
+      APP_URL: "http://localhost:3000",
+      KEEP: "1",
+    });
   });
 
   it("leaves environment untouched without the rewriteComposePorts opt-in", () => {
@@ -846,8 +866,8 @@ describe("service environment and shifted ports", () => {
         serviceEnvironment: { web: { APP_URL: "http://localhost:{port:3000}" } },
       }),
     );
-    // the values arrive already rendered; {port:3000} here is a literal the rewrite
-    // then shifts like any other reference
+    // the values arrive already rendered; overrides are kept as written even when
+    // rewriting is on (the caller renders {port:3000} to the slot port already)
     expect(service(result, "web").environment).toEqual({
       APP_URL: "http://localhost:{port:3000}",
       KEEP: "1",

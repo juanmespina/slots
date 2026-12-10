@@ -7,7 +7,14 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig, type Config } from "../src/config.ts";
-import { focus, focusForwards, focusOff, focusedSlot, releaseFocus } from "../src/focus.ts";
+import {
+  focus,
+  focusForwards,
+  focusOff,
+  focusedSlot,
+  readFocusRecord,
+  releaseFocus,
+} from "../src/focus.ts";
 import { isProcessAlive, processStartTime } from "../src/lock.ts";
 import type { ComposeModel } from "../src/compose.ts";
 
@@ -123,6 +130,17 @@ describe("focus", () => {
     };
     expect(isProcessAlive(record.pid)).toBe(true);
     expect(record.started).toBe(await processStartTime(record.pid));
+  });
+
+  it("keeps the worker's binds in the record so stopping waits for the ports", async () => {
+    const base = await freePort();
+    writeSlotModel(1, { web: base });
+    await focus({ config }, 1);
+
+    // readFocusRecord is what stopFocus uses: dropping `binds` there used to skip the
+    // wait-for-free-ports step entirely
+    const record = await readFocusRecord(focusFile());
+    expect(record?.binds).toEqual([{ host: "127.0.0.1", port: base }]);
   });
 
   it("switches focus between slots on the same port without touching the upstreams", async () => {

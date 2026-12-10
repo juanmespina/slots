@@ -31,19 +31,29 @@ const memoryLimit = z
 // a single file or an ordered list, merged by Compose in the order given
 const fileOrFiles = z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]);
 
-// the files Compose loads when `compose:` is not set, in preference order, and the
-// override files it merges on top of each base name
+// The files Compose loads when `compose:` is not set, in preference order: the first
+// existing base name plus the first existing override name (verified against
+// `docker compose config`; notably `.yml` beats `.yaml` inside each family, and the
+// override need not share the base's family).
 const COMPOSE_BASE_NAMES = [
   "compose.yaml",
   "compose.yml",
-  "docker-compose.yaml",
   "docker-compose.yml",
+  "docker-compose.yaml",
 ];
 
-// a duration the compose --wait-timeout flag accepts, in whole units (120s, 2m, 1h)
+const COMPOSE_OVERRIDE_NAMES = [
+  "compose.override.yml",
+  "compose.override.yaml",
+  "docker-compose.override.yml",
+  "docker-compose.override.yaml",
+];
+
+// a duration the compose --wait-timeout flag accepts, in whole units (120s, 2m, 1h);
+// 0 disables the timeout, which is exactly the hang this option exists to prevent
 const duration = z
   .string()
-  .regex(/^\d+[smh]$/, "must look like 120s, 5m or 1h")
+  .regex(/^[1-9]\d*[smh]$/, "must look like 120s, 5m or 1h")
   .default("120s");
 
 const configSchema = z.strictObject({
@@ -212,11 +222,8 @@ export function loadConfig(file: string, home: string = homedir()): Config {
         `compose: no compose file found in ${configDir} (looked for ${COMPOSE_BASE_NAMES.join(", ")})`,
       );
     }
-    const prefix = path.basename(base).startsWith("docker-compose") ? "docker-compose" : "compose";
-    const overrides = [`${prefix}.override.yaml`, `${prefix}.override.yml`]
-      .map((name) => path.join(configDir, name))
-      .filter(isFile);
-    composeFiles = [base, ...overrides];
+    const override = COMPOSE_OVERRIDE_NAMES.map((name) => path.join(configDir, name)).find(isFile);
+    composeFiles = override === undefined ? [base] : [base, override];
   } else {
     // an explicit list disables auto-detection, exactly like -f does for Compose
     composeFiles = asFiles(data.compose);

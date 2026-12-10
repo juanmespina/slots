@@ -15,7 +15,7 @@ import { publishedPorts, type ComposeModel } from "./compose.ts";
 import type { Config } from "./config.ts";
 import { readSlotModel } from "./docker.ts";
 import { SlotsError } from "./errors.ts";
-import { isProcessAlive, processStartTime } from "./lock.ts";
+import { isProcessAlive, processStartTime, withLockFile } from "./lock.ts";
 import { assertSlot, paths, writePrivateFile, type CommandContext } from "./state.ts";
 
 const READY_TIMEOUT_MS = 10_000;
@@ -44,16 +44,27 @@ const focusFile = (config: Config): string => path.join(config.slotsDir, config.
 const readyFile = (config: Config): string =>
   path.join(config.slotsDir, config.name, "focus.ready");
 
-async function readRecord(file: string): Promise<FocusRecord | null> {
+export async function readFocusRecord(file: string): Promise<FocusRecord | null> {
   try {
     const data = JSON.parse(await readFile(file, "utf8")) as Partial<FocusRecord>;
-    return typeof data.pid === "number" && typeof data.slot === "number"
-      ? {
-          pid: data.pid,
-          started: typeof data.started === "string" ? data.started : null,
-          slot: data.slot,
-        }
-      : null;
+    if (typeof data.pid !== "number" || typeof data.slot !== "number") return null;
+    const binds = Array.isArray(data.binds)
+      ? data.binds
+          .filter(
+            (bind): bind is { host: string; port: number } =>
+              typeof bind === "object" &&
+              bind !== null &&
+              typeof bind.host === "string" &&
+              typeof bind.port === "number",
+          )
+          .map(({ host, port }) => ({ host, port }))
+      : undefined;
+    return {
+      pid: data.pid,
+      started: typeof data.started === "string" ? data.started : null,
+      slot: data.slot,
+      ...(binds === undefined ? {} : { binds }),
+    };
   } catch {
     return null;
   }
@@ -143,7 +154,7 @@ async function waitForFreePorts(binds: { host: string; port: number }[]): Promis
  */
 async function stopFocus(config: Config): Promise<"stopped" | "none" | "unverified"> {
   const file = focusFile(config);
-  const record = await readRecord(file);
+  const record = await readFocusRecord(file);
   if (record === null) {
     await rm(readyFile(config), { force: true });
     return "none";
@@ -232,8 +243,7 @@ async function spawnWorker(config: Config, forwards: Forward[]): Promise<number>
   return pid;
 }
 
-/** `slots focus <slot>`: forward the slot's original published ports to its shifted ones. */
-export async function focus({ config }: CommandContext, slot: number): Promise<void> {
+async function focusUnlocked({ config }: CommandContext, slot: number): Promise<void> {
   assertSlot(config, slot);
   const slotPaths = paths(config, slot, null);
   const model = readSlotModel(slotPaths.composeFile, slot);
@@ -254,18 +264,31 @@ export async function focus({ config }: CommandContext, slot: number): Promise<v
   await mkdir(path.dirname(focusFile(config)), { recursive: true });
   const previous = await stopFocus(config);
   if (previous === "unverified") {
-    const record = await readRecord(focusFile(config));
+    const record = await readFocusRecord(focusFile(config));
     console.warn(
       `a process recorded as 'slots focus' (pid ${record?.pid}) is running but its start ` +
         "time cannot be verified; leaving it running",
     );
   }
   const pid = await spawnWorker(config, forwards);
+  // the OS start-time probe can lag a just-spawned process; give it a moment before
+  // recording `null`, which would make the worker unverifiable forever after
+  let started = await processStartTime(pid);
+  for (let attempt = 0; started === null && attempt < 4; attempt++) {
+    await sleep(50);
+    started = await processStartTime(pid);
+  }
+  if (started === null) {
+    console.warn(
+      `could not read the focus worker's start time (pid ${pid}); ` +
+        "'slots focus --off' will not be able to verify and stop it",
+    );
+  }
   await writePrivateFile(
     focusFile(config),
     JSON.stringify({
       pid,
-      started: await processStartTime(pid),
+      started,
       slot,
       // stopFocus waits on these: a killed worker releases its binds a beat after it dies
       binds: specForwards(forwards).flatMap((forward) =>
@@ -280,9 +303,17 @@ export async function focus({ config }: CommandContext, slot: number): Promise<v
   }
 }
 
-/** `slots focus --off`: release the focused slot's original ports. */
-export async function focusOff({ config }: CommandContext): Promise<void> {
-  const record = await readRecord(focusFile(config));
+/**
+ * `slots focus <slot>`: forward the slot's original published ports to its shifted ones.
+ * The `focus` lock serializes focus/focusOff/releaseFocus across slots: all of them swap
+ * the same base ports and `focus.json`.
+ */
+export async function focus(context: CommandContext, slot: number): Promise<void> {
+  await withLockFile(context.config, "focus", () => focusUnlocked(context, slot));
+}
+
+async function focusOffUnlocked({ config }: CommandContext): Promise<void> {
+  const record = await readFocusRecord(focusFile(config));
   const stopped = await stopFocus(config);
   if (stopped === "unverified") {
     console.warn(
@@ -298,9 +329,13 @@ export async function focusOff({ config }: CommandContext): Promise<void> {
   }
 }
 
-/** `slots down` calls this so removing the focused slot also releases its ports. */
-export async function releaseFocus(config: Config, slot: number): Promise<void> {
-  const record = await readRecord(focusFile(config));
+/** `slots focus --off`: release the focused slot's original ports. */
+export async function focusOff(context: CommandContext): Promise<void> {
+  await withLockFile(context.config, "focus", () => focusOffUnlocked(context));
+}
+
+async function releaseFocusUnlocked(config: Config, slot: number): Promise<void> {
+  const record = await readFocusRecord(focusFile(config));
   if (record?.slot !== slot) return;
   const stopped = await stopFocus(config);
   if (stopped === "unverified") {
@@ -313,9 +348,14 @@ export async function releaseFocus(config: Config, slot: number): Promise<void> 
   }
 }
 
+/** `slots down` calls this so removing the focused slot also releases its ports. */
+export async function releaseFocus(config: Config, slot: number): Promise<void> {
+  await withLockFile(config, "focus", () => releaseFocusUnlocked(config, slot));
+}
+
 /** The slot whose focus worker is verifiably running, for `slots ls`; null otherwise. */
 export async function focusedSlot(config: Config): Promise<number | null> {
-  const record = await readRecord(focusFile(config));
+  const record = await readFocusRecord(focusFile(config));
   if (record === null || !isProcessAlive(record.pid)) return null;
   const started = await processStartTime(record.pid);
   return started !== null && started === record.started ? record.slot : null;

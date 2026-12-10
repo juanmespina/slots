@@ -207,17 +207,14 @@ function warnShiftedPorts(
   }
 }
 
-// Keys of a service's environment whose value puts a shifted port behind a host-facing
-// address. Overrides (env.set for a worktree repo, services.<name>.env) shadow the compose
-// value, so a shadowed key is judged on the value that actually reaches the container.
-// Keys and ports only — a value may be a secret.
-function serviceEnvPortRefs(
+// The environment values that shadow a service's compose-declared ones: env.set of the
+// repos the service uses, then services.<name>.env — judged on what reaches the container.
+function serviceEnvOverrides(
   name: string,
   service: Record<string, unknown>,
-  ports: ReadonlySet<number>,
   slotRepos: SlotRepo[],
   serviceEnv: Record<string, Record<string, string>>,
-): { key: string; port: number }[] {
+): Map<string, string> {
   const overrides = new Map<string, string>();
   for (const repo of serviceRepos(service, slotRepos)) {
     for (const [key, value] of Object.entries(repo.environment ?? {})) {
@@ -225,24 +222,26 @@ function serviceEnvPortRefs(
     }
   }
   for (const [key, value] of Object.entries(serviceEnv[name] ?? {})) overrides.set(key, value);
-  const seen = new Set<string>();
-  const refs: { key: string; port: number }[] = [];
-  const add = (key: string, port: number) => {
-    if (seen.has(`${key}:${port}`)) return;
-    seen.add(`${key}:${port}`);
-    refs.push({ key, port });
-  };
-  for (const { key, port } of environmentPortRefs(
-    service.environment,
-    ports,
-    new Set(overrides.keys()),
-  )) {
-    add(key, port);
+  return overrides;
+}
+
+// {key,port} refs whose value puts a port of `ports` behind a host-facing address, once
+// per key and port, merged from the compose values and the override values
+function envPortRefs(
+  environment: unknown,
+  ports: ReadonlySet<number>,
+  overrides: ReadonlyMap<string, string>,
+): { key: string; port: number }[] {
+  const found = new Map<string, { key: string; port: number }>();
+  for (const ref of environmentPortRefs(environment, ports, new Set(overrides.keys()))) {
+    found.set(`${ref.key}:${ref.port}`, ref);
   }
   for (const [key, value] of overrides) {
-    for (const port of valuePortReferences(value, ports)) add(key, port);
+    for (const port of valuePortReferences(value, ports)) {
+      found.set(`${key}:${port}`, { key, port });
+    }
   }
-  return refs;
+  return [...found.values()];
 }
 
 // The same shifted-port check as warnShiftedPorts, for service.environment instead of
@@ -262,7 +261,8 @@ function warnShiftedEnvPorts(
   );
   for (const [name, service] of Object.entries(model.services)) {
     if (only && !only.has(name)) continue;
-    for (const { key, port } of serviceEnvPortRefs(name, service, ports, slotRepos, serviceEnv)) {
+    const overrides = serviceEnvOverrides(name, service, slotRepos, serviceEnv);
+    for (const { key, port } of envPortRefs(service.environment, ports, overrides)) {
       console.warn(
         `service '${name}': environment ${key} contains port ${port}, which slot ${slot} publishes as ${port + slot * config.portStep}; set services.${name}.env or rewriteComposePorts in slots.yaml`,
       );
@@ -431,16 +431,37 @@ async function upUnlocked(
       );
       for (const [name, service] of Object.entries(model.services)) {
         if (starting && !starting.has(name)) continue;
-        for (const { key, port } of serviceEnvPortRefs(
-          name,
-          service,
+        const overrides = serviceEnvOverrides(name, service, slotRepos, serviceEnv);
+        const shifted = environmentPortRefs(
+          service.environment,
           ports,
-          slotRepos,
-          serviceEnv,
-        )) {
+          new Set(overrides.keys()),
+          true,
+        );
+        const shiftedIds = new Set(shifted.map((ref) => `${ref.key}:${ref.port}`));
+        for (const { key, port } of shifted) {
           console.log(
             `service '${name}': rewrote environment ${key} port ${port} -> ${port + slot * config.portStep}`,
           );
+        }
+        // what was not rewritten still deserves a warning: a wildcard like 0.0.0.0 is a
+        // listen address, and an override value is kept as written on purpose
+        for (const { key, port } of environmentPortRefs(
+          service.environment,
+          ports,
+          new Set(overrides.keys()),
+        )) {
+          if (shiftedIds.has(`${key}:${port}`)) continue;
+          console.warn(
+            `service '${name}': environment ${key} contains port ${port} behind a wildcard address; it is kept as written (probably a listen address)`,
+          );
+        }
+        for (const [key, value] of overrides) {
+          for (const port of valuePortReferences(value, ports)) {
+            console.warn(
+              `service '${name}': environment ${key} contains port ${port}, which slot ${slot} publishes as ${port + slot * config.portStep}; overrides are kept as written — use {port:${port}} in the value to follow the slot`,
+            );
+          }
         }
       }
     } else {

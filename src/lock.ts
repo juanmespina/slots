@@ -86,20 +86,21 @@ function lockOwner(file: string): number | null {
 }
 
 /**
- * Runs `command` while holding `<slotsDir>/<name>/<slot>.lock`, which holds the pid of the
+ * Runs `command` while holding `<slotsDir>/<name>/<name>.lock`, which holds the pid of the
  * running command. The file lives next to the slot folder so `down` can delete the folder.
  * A lock whose process is gone (or whose content is unreadable) is replaced.
  * ponytail: two commands that find the same stale lock at the same moment can both take it,
  * and a pid reused by an unrelated process keeps a stale lock alive; the fix for both is OS
  * file locking, which Node does not have.
  */
-export async function withSlotLock<T>(
+export async function withLockFile<T>(
   config: Config,
-  slot: number,
+  name: string,
   command: () => Promise<T>,
+  what = `'${name}'`,
 ): Promise<T> {
   const base = path.join(config.slotsDir, config.name);
-  const file = path.join(base, `${slot}.lock`);
+  const file = path.join(base, `${name}.lock`);
   const temp = `${file}.${process.pid}.tmp`;
   await mkdir(base, { recursive: true });
   for (;;) {
@@ -118,7 +119,7 @@ export async function withSlotLock<T>(
       const owner = lockOwner(file);
       if (owner !== null && isProcessAlive(owner)) {
         throw new SlotsError(
-          `slot ${slot} is busy: another slots command (pid ${owner}) is running on it`,
+          `${what} is busy: another slots command (pid ${owner}) is running on it`,
         );
       }
       await rm(file, { force: true });
@@ -130,6 +131,14 @@ export async function withSlotLock<T>(
     // only the owner removes the lock: a displaced process must not delete someone else's
     if (lockOwner(file) === process.pid) await rm(file, { force: true });
   }
+}
+
+export async function withSlotLock<T>(
+  config: Config,
+  slot: number,
+  command: () => Promise<T>,
+): Promise<T> {
+  return withLockFile(config, String(slot), command, `slot ${slot}`);
 }
 
 // The slot number is checked here because the lock file name is built from it.

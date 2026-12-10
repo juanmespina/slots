@@ -164,8 +164,20 @@ hooks: { onUp: ["echo {slot}"] }
 
   it("auto-detects the compose file and its override when compose is omitted", () => {
     writeFileSync(path.join(dir, "docker-compose.override.yml"), "services: {}\n");
-    // a mismatched companion name is not merged: overrides pair with their base prefix
+    writeFileSync(path.join(dir, "docker-compose.override.yaml"), "services: {}\n");
+    // the override need not share the base's family, and only the first found is merged —
+    // verified against `docker compose config`: compose.override.yml beats both
     writeFileSync(path.join(dir, "compose.override.yml"), "services: {}\n");
+    writeFileSync(path.join(dir, "compose.override.yaml"), "services: {}\n");
+    const config = loadConfig(writeConfig(minimal), home);
+    expect(config.composeFiles).toEqual([
+      path.join(dir, "docker-compose.yml"),
+      path.join(dir, "compose.override.yml"),
+    ]);
+  });
+
+  it("merges a docker-compose.override.yml onto a docker-compose.yml base when it is first", () => {
+    writeFileSync(path.join(dir, "docker-compose.override.yml"), "services: {}\n");
     const config = loadConfig(writeConfig(minimal), home);
     expect(config.composeFiles).toEqual([
       path.join(dir, "docker-compose.yml"),
@@ -236,7 +248,8 @@ hooks: { onUp: ["echo {slot}"] }
   });
 
   it("rejects a waitTimeout that is not a whole-unit duration", () => {
-    for (const value of ["120", "1.5s", "soon"]) {
+    // "0s" would pass --wait-timeout 0, which disables the cap entirely
+    for (const value of ["120", "1.5s", "soon", "0s", "0m"]) {
       expect(() => loadConfig(writeConfig(minimal + `waitTimeout: ${value}\n`), home)).toThrow(
         /waitTimeout/,
       );

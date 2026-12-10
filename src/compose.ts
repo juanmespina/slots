@@ -1,5 +1,5 @@
 import path from "node:path";
-import { shiftValuePorts, valuePortReferences } from "./env.ts";
+import { shiftValuePorts, shiftablePortReferences, valuePortReferences } from "./env.ts";
 
 type Json = Record<string, unknown>;
 
@@ -256,42 +256,55 @@ function addRepoEnvironment(service: Json, repos: SlotRepo[]): void {
 }
 
 // moves host-facing port references that name a port the slot shifts; a bare KEY entry
-// (value taken from the shell) has no literal to rewrite
-function shiftEnvironment(service: Json, ports: ReadonlySet<number>, offset: number): void {
+// (value taken from the shell) has no literal to rewrite, and keys in `skip` are left
+// alone — an explicit env.set / services.<name>.env value is authoritative (it may pin
+// the base port on purpose, e.g. for `slots focus`)
+function shiftEnvironment(
+  service: Json,
+  ports: ReadonlySet<number>,
+  offset: number,
+  skip: ReadonlySet<string> = new Set(),
+): void {
   const env = service.environment;
   if (Array.isArray(env)) {
     service.environment = env.map((entry) => {
       if (typeof entry !== "string") return entry;
       const separator = entry.indexOf("=");
-      return separator === -1
-        ? entry
-        : entry.slice(0, separator + 1) +
-            shiftValuePorts(entry.slice(separator + 1), ports, offset);
+      if (separator === -1 || skip.has(entry.slice(0, separator))) return entry;
+      return (
+        entry.slice(0, separator + 1) + shiftValuePorts(entry.slice(separator + 1), ports, offset)
+      );
     });
     return;
   }
   const object = asObject(env);
   if (!object) return;
   for (const [key, value] of Object.entries(object)) {
-    if (typeof value === "string") object[key] = shiftValuePorts(value, ports, offset);
+    if (!skip.has(key) && typeof value === "string") {
+      object[key] = shiftValuePorts(value, ports, offset);
+    }
   }
 }
 
 /**
  * The keys of a service `environment` (mapping or KEY=value list) whose value puts one of
  * `ports` behind a host-facing address, once per key and port. Keys in `skip` are ignored
- * (an override replaces the value, so it is scanned there instead). Key and port only,
- * never values, so callers can print them safely.
+ * (an override replaces the value, so it is scanned there instead). With `shiftableOnly`
+ * only references shiftValuePorts would move are reported (wildcard listen addresses like
+ * `0.0.0.0:3000` are excluded). Key and port only, never values, so callers can print
+ * them safely.
  */
 export function environmentPortRefs(
   environment: unknown,
   ports: ReadonlySet<number>,
   skip: ReadonlySet<string> = new Set(),
+  shiftableOnly = false,
 ): { key: string; port: number }[] {
+  const refs = shiftableOnly ? shiftablePortReferences : valuePortReferences;
   const found = new Map<string, { key: string; port: number }>();
   const scan = (key: string, value: unknown) => {
     if (skip.has(key) || typeof value !== "string") return;
-    for (const port of valuePortReferences(value, ports)) {
+    for (const port of refs(value, ports)) {
       found.set(`${key}:${port}`, { key, port });
     }
   };
@@ -450,9 +463,16 @@ export function toSlotCompose(model: ComposeModel, options: SlotComposeOptions):
         }
       }
     }
+    // keys an override owns: rewriting them would fight the explicit value
+    const overrideKeys = new Set([
+      ...serviceRepos(service, options.repos).flatMap((repo) =>
+        Object.keys(repo.environment ?? {}),
+      ),
+      ...Object.keys(options.serviceEnvironment?.[name] ?? {}),
+    ]);
     addRepoEnvironment(service, options.repos);
     mergeEnvironment(service, options.serviceEnvironment?.[name] ?? {});
-    if (options.rewriteEnvPorts) shiftEnvironment(service, basePorts, offset);
+    if (options.rewriteEnvPorts) shiftEnvironment(service, basePorts, offset, overrideKeys);
     mapBuild(service, options.repos);
     mapVolumes(service, options.repos);
     mapWatch(service, options.repos);
