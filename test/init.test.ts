@@ -295,6 +295,50 @@ describe("planInit", () => {
     expect(yaml).toContain("{port:8080}");
     expect(yaml).toContain("DB_URL");
   });
+
+  it("derives {port:N} templates from a tracked env file too", async () => {
+    const repo = makeRepo("proj", { ".env": "API_URL=http://localhost:8080/x\n" });
+    const result = await plan(
+      model({
+        services: {
+          api: { build: { context: repo }, ports: [{ target: 80, published: "8080" }] },
+        },
+      }),
+    );
+    expect(result.repos[0]?.envCopy).toEqual([]);
+    expect(result.repos[0]?.envSet).toEqual({ API_URL: "http://localhost:{port:8080}/x" });
+  });
+
+  it("discovers the .env next to a compose file inside a repo subfolder", async () => {
+    const repo = makeRepo("proj", {
+      ".gitignore": "deploy/.env\n",
+      "deploy/compose.yaml": "services: {}\n",
+    });
+    writeFileSync(path.join(repo, "deploy", ".env"), "A=1\n");
+    const result = await planInit({
+      model: model({ services: { api: { build: { context: repo } } } }),
+      composeFile: path.join(repo, "deploy", "compose.yaml"),
+      configFile: path.join(dir, "slots.yaml"),
+      cwd: dir,
+    });
+    expect(result.repos[0]?.envCopy).toEqual(["deploy/.env"]);
+  });
+
+  it("templates the last KEY= line when an env file repeats a key", async () => {
+    const repo = makeRepo("proj", { ".gitignore": ".env\n" });
+    writeFileSync(
+      path.join(repo, ".env"),
+      "API_URL=http://localhost:8080/old\nAPI_URL=http://localhost:8080/new\n",
+    );
+    const result = await plan(
+      model({
+        services: {
+          api: { build: { context: repo }, ports: [{ target: 80, published: "8080" }] },
+        },
+      }),
+    );
+    expect(result.repos[0]?.envSet).toEqual({ API_URL: "http://localhost:{port:8080}/new" });
+  });
 });
 
 describe("choosePortStep", () => {
@@ -339,7 +383,9 @@ describe("warnings", () => {
     expect(text).toContain("network_mode: host");
     expect(text).toContain("service 'gated' only runs under Compose profile(s) debug");
     expect(text).toContain(`bind mount ${path.join(dir, "data")} is shared by every slot`);
-    expect(text).toContain(`bind mount ${path.join(dir, "data")} does not exist`);
+    expect(text).toContain(
+      `${path.join(dir, "data")} does not exist (a build context or bind mount source)`,
+    );
   });
 });
 

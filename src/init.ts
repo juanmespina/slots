@@ -259,19 +259,19 @@ async function needsCopy(root: string, rel: string): Promise<boolean> {
   return (await hostGitOrNull(root, "ls-files", "--error-unmatch", "--", rel)) === null;
 }
 
-/** The raw value of a `KEY=` (or `export KEY=`) line, with one level of quotes stripped. */
+/** The raw value of the last `KEY=` (or `export KEY=`) line, quotes stripped; dotenv last-wins. */
 function envValue(text: string, key: string): string | null {
+  let value: string | null = null;
   for (const line of text.split(/\r?\n/)) {
     const match = /^\s*(?:export\s+)?([^=\s]+)\s*=\s*(.*)$/.exec(line);
     if (match === null || match[1] !== key) continue;
-    let value = (match[2] ?? "").trim();
+    value = (match[2] ?? "").trim();
     const quote = value[0];
     if (value.length >= 2 && (quote === '"' || quote === "'") && value.endsWith(quote)) {
       value = value.slice(1, -1);
     }
-    return value;
   }
-  return null;
+  return value;
 }
 
 interface EnvPlan {
@@ -290,21 +290,31 @@ async function discoverEnv(
   root: string,
   model: ComposeModel,
   published: ReadonlySet<number>,
+  composeDir: string,
 ): Promise<EnvPlan> {
   const copy: string[] = [];
+  // every env file found inside the repo, tracked or not: `set` templates are read from
+  // all of them (a tracked file ships its unshifted values in the clone too), while
+  // `copy` only lists the untracked subset a clone is missing
+  const files: string[] = [];
   const seen = new Set<string>();
   const add = async (abs: string): Promise<void> => {
     const rel = insideRepoRel(root, abs);
     if (rel === null || seen.has(rel)) return;
     seen.add(rel);
+    const file = path.join(root, rel);
+    if (!existsSync(file) || !statSync(file).isFile()) return;
+    files.push(rel);
     if (await needsCopy(root, rel)) copy.push(rel);
   };
   await add(path.join(root, ".env"));
+  // the project `.env` sits next to the compose file, which can live in a repo subfolder
+  await add(path.join(composeDir, ".env"));
   for (const abs of modelEnvFiles(model)) await add(abs);
 
   const set: Record<string, string> = {};
   const manual: { key: string; ports: number[] }[] = [];
-  for (const rel of copy) {
+  for (const rel of files) {
     const text = await readFile(path.join(root, rel), "utf8");
     const byKey = new Map<string, Set<number>>();
     for (const { key, port } of findPortReferences(text, published, new Set())) {
@@ -360,6 +370,7 @@ export async function planInit(options: {
   const { composeFile, configFile } = options;
   const model = canonicalizeModel(options.model);
   const cwd = canon(options.cwd);
+  const composeAbs = canon(composeFile);
   const configDir = canon(path.dirname(configFile));
   const relative = (p: string): string => {
     const rel = path.relative(configDir, p);
@@ -379,7 +390,9 @@ export async function planInit(options: {
   }
 
   const warnings = missing.map(
-    (source) => `bind mount ${source} does not exist; 'slots up' fails on missing bind sources`,
+    (source) =>
+      `${source} does not exist (a build context or bind mount source); ` +
+      "'slots up' fails on missing paths",
   );
   const shared = findSharedResources(model, roots);
   warnings.push(...shared.warnings);
@@ -408,7 +421,7 @@ export async function planInit(options: {
     let name = base;
     for (let i = 2; usedNames.has(name); i++) name = `${base}-${i}`;
     usedNames.add(name);
-    const env = await discoverEnv(root, model, published);
+    const env = await discoverEnv(root, model, published, path.dirname(composeAbs));
     repos.push({
       name,
       root,
@@ -434,7 +447,7 @@ export async function planInit(options: {
         ? model.name
         : path.basename(path.dirname(composeFile)),
     ),
-    compose: relative(canon(composeFile)),
+    compose: relative(composeAbs),
     portStep,
     repos,
     ports,
