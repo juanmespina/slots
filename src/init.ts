@@ -11,7 +11,7 @@ import {
   type ComposeModel,
   type PublishedPort,
 } from "./compose.ts";
-import { composeModel } from "./docker.ts";
+import { composeModel, composeModelUnresolved } from "./docker.ts";
 import { findPortReferences } from "./env.ts";
 import { SlotsError } from "./errors.ts";
 import { ensurePrerequisites } from "./preflight.ts";
@@ -59,10 +59,18 @@ export interface InitPlan {
   repos: InitRepo[];
   ports: PublishedPort[];
   /**
-   * env.set entries held back because the value may hold a secret (credentials).
-   * Rendered as comments in the file and printed as warnings, never written.
+   * env.set entries held back from the file because writing them is unsafe: the value
+   * may hold a secret ("secret"), it lives in a file the clone already ships ("tracked",
+   * a rewrite would dirty every slot), or the key differs across files ("conflict", one
+   * shared value would misroute them). Rendered as comments and printed as warnings.
    */
-  manualSet: { repo: string; key: string; ports: number[] }[];
+  manualSet: {
+    repo: string;
+    key: string;
+    ports: number[];
+    reason: "secret" | "tracked" | "conflict";
+    files: string[];
+  }[];
   warnings: string[];
 }
 
@@ -259,25 +267,35 @@ async function needsCopy(root: string, rel: string): Promise<boolean> {
   return (await hostGitOrNull(root, "ls-files", "--error-unmatch", "--", rel)) === null;
 }
 
-/** The raw value of the last `KEY=` (or `export KEY=`) line, quotes stripped; dotenv last-wins. */
-function envValue(text: string, key: string): string | null {
-  let value: string | null = null;
+/** KEY → last `KEY=` (or `export KEY=`) value of a dotenv file, quotes stripped; dotenv last-wins. */
+function parseEnvFile(text: string): Map<string, string> {
+  const values = new Map<string, string>();
   for (const line of text.split(/\r?\n/)) {
     const match = /^\s*(?:export\s+)?([^=\s]+)\s*=\s*(.*)$/.exec(line);
-    if (match === null || match[1] !== key) continue;
-    value = (match[2] ?? "").trim();
+    if (match === null) continue;
+    let value = (match[2] ?? "").trim();
     const quote = value[0];
     if (value.length >= 2 && (quote === '"' || quote === "'") && value.endsWith(quote)) {
       value = value.slice(1, -1);
     }
+    values.set(match[1] as string, value);
   }
-  return value;
+  return values;
 }
+
+// a credential is `user:pass@` or a credential-looking query parameter (?token=, &api_key=)
+const CREDENTIAL_VALUE =
+  /@|[?&][a-z0-9_-]*(?:token|secret|password|passwd|pwd|key|auth|credential|session)[a-z0-9_-]*=/i;
 
 interface EnvPlan {
   copy: string[];
   set: Record<string, string>;
-  manual: { key: string; ports: number[] }[];
+  manual: {
+    key: string;
+    ports: number[];
+    reason: "secret" | "tracked" | "conflict";
+    files: string[];
+  }[];
 }
 
 /**
@@ -286,54 +304,82 @@ interface EnvPlan {
  * port behind a host address. A value holding credentials (`user:pass@`) is never written
  * into slots.yaml: it goes to `manual` so the file can carry a comment instead.
  */
+/**
+ * Env discovery for one repo. `env.copy` lists the untracked files a clone is missing.
+ * `env.set` templates every published-port value behind a host address — but `up` applies
+ * `set` by rewriting the repo-root `.env` plus the `copy` files, so a key is demoted to
+ * `manual` (commented, never written) when that rewrite cannot reach it safely: the value
+ * looks secret, every file holding it is tracked by Git (a rewrite would dirty the clone
+ * and block `down`), the root `.env` itself is tracked (any `set` dirties it), or files
+ * disagree on the key and one shared value would misroute them.
+ */
 async function discoverEnv(
   root: string,
-  model: ComposeModel,
   published: ReadonlySet<number>,
   composeDir: string,
+  envFiles: string[],
 ): Promise<EnvPlan> {
   const copy: string[] = [];
-  // every env file found inside the repo, tracked or not: `set` templates are read from
-  // all of them (a tracked file ships its unshifted values in the clone too), while
-  // `copy` only lists the untracked subset a clone is missing
-  const files: string[] = [];
+  const found: { rel: string; tracked: boolean }[] = [];
   const seen = new Set<string>();
   const add = async (abs: string): Promise<void> => {
-    const rel = insideRepoRel(root, abs);
+    const rel = insideRepoRel(root, canon(abs));
     if (rel === null || seen.has(rel)) return;
     seen.add(rel);
     const file = path.join(root, rel);
     if (!existsSync(file) || !statSync(file).isFile()) return;
-    files.push(rel);
-    if (await needsCopy(root, rel)) copy.push(rel);
+    const tracked = !(await needsCopy(root, rel));
+    found.push({ rel, tracked });
+    if (!tracked) copy.push(rel);
   };
   await add(path.join(root, ".env"));
   // the project `.env` sits next to the compose file, which can live in a repo subfolder
   await add(path.join(composeDir, ".env"));
-  for (const abs of modelEnvFiles(model)) await add(abs);
+  for (const abs of envFiles) await add(abs);
+
+  const keyPorts = new Map<string, Set<number>>();
+  const owners = new Map<string, { rel: string; value: string; tracked: boolean }[]>();
+  for (const { rel, tracked } of found) {
+    const text = await readFile(path.join(root, rel), "utf8");
+    for (const { key, port } of findPortReferences(text, published, new Set())) {
+      const ports = keyPorts.get(key) ?? new Set<number>();
+      ports.add(port);
+      keyPorts.set(key, ports);
+    }
+    for (const [key, value] of parseEnvFile(text)) {
+      const list = owners.get(key) ?? [];
+      list.push({ rel, value, tracked });
+      owners.set(key, list);
+    }
+  }
+
+  // `up` rewrites every `set` key into the root `.env`; a tracked one goes dirty on the
+  // first `up` of every slot and `down` refuses it without --force
+  const rootEnvTracked = found.some((file) => file.rel === ".env" && file.tracked);
 
   const set: Record<string, string> = {};
-  const manual: { key: string; ports: number[] }[] = [];
-  for (const rel of files) {
-    const text = await readFile(path.join(root, rel), "utf8");
-    const byKey = new Map<string, Set<number>>();
-    for (const { key, port } of findPortReferences(text, published, new Set())) {
-      const ports = byKey.get(key) ?? new Set<number>();
-      ports.add(port);
-      byKey.set(key, ports);
+  const manual: EnvPlan["manual"] = [];
+  for (const [key, ports] of keyPorts) {
+    const sources = owners.get(key) ?? [];
+    const files = sources.map((source) => source.rel);
+    const values = new Set(sources.map((source) => source.value));
+    const reason =
+      rootEnvTracked || sources.every((source) => source.tracked)
+        ? ("tracked" as const)
+        : values.size > 1
+          ? ("conflict" as const)
+          : CREDENTIAL_VALUE.test(sources[0]?.value ?? "")
+            ? ("secret" as const)
+            : null;
+    if (reason !== null) {
+      manual.push({ key, ports: [...ports], reason, files });
+      continue;
     }
-    for (const [key, ports] of byKey) {
-      if (key in set) continue;
-      const value = envValue(text, key);
-      if (value === null) continue;
-      if (value.includes("@")) {
-        manual.push({ key, ports: [...ports] });
-        continue;
-      }
-      set[key] = value.replace(HOST_PORT_VALUE, (match, host: string, port: string) =>
-        ports.has(Number(port)) ? `${host}:{port:${port}}` : match,
-      );
-    }
+    const value = sources[0]?.value;
+    if (value === undefined) continue;
+    set[key] = value.replace(HOST_PORT_VALUE, (match, host: string, port: string) =>
+      ports.has(Number(port)) ? `${host}:{port:${port}}` : match,
+    );
   }
   return { copy, set, manual };
 }
@@ -366,6 +412,9 @@ export async function planInit(options: {
   composeFile: string;
   configFile: string;
   cwd: string;
+  /** Service env_file paths; the resolved model inlines them, so they come from a
+   * `--no-env-resolution` config run. */
+  envFiles?: string[];
 }): Promise<InitPlan> {
   const { composeFile, configFile } = options;
   const model = canonicalizeModel(options.model);
@@ -394,6 +443,32 @@ export async function planInit(options: {
       `${source} does not exist (a build context or bind mount source); ` +
       "'slots up' fails on missing paths",
   );
+  // `up` rewrites contexts and binds by the spelling the resolved model reports, while
+  // discovery compares canonical paths: a link or 8.3 spelling looks isolated to `init`
+  // but keeps pointing at the main checkout in every slot
+  for (const service of Object.values(options.model.services)) {
+    const aliased: string[] = [];
+    const build = asObject(service.build);
+    if (typeof build?.context === "string" && !isRemoteContext(build.context)) {
+      aliased.push(build.context);
+    }
+    for (const volume of Array.isArray(service.volumes) ? service.volumes : []) {
+      const bind = asObject(volume);
+      if (bind?.type === "bind" && typeof bind.source === "string") {
+        aliased.push(bind.source);
+      }
+    }
+    for (const source of aliased) {
+      const real = canon(source);
+      if (real !== source) {
+        warnings.push(
+          `${source} resolves to ${real} through a link or short name; 'slots up' rewrites ` +
+            "mounts by path spelling, so slot containers would share the main checkout — " +
+            "point the compose file at the real path",
+        );
+      }
+    }
+  }
   const shared = findSharedResources(model, roots);
   warnings.push(...shared.warnings);
   for (const error of shared.errors) {
@@ -421,7 +496,12 @@ export async function planInit(options: {
     let name = base;
     for (let i = 2; usedNames.has(name); i++) name = `${base}-${i}`;
     usedNames.add(name);
-    const env = await discoverEnv(root, model, published, path.dirname(composeAbs));
+    const env = await discoverEnv(
+      root,
+      published,
+      path.dirname(composeAbs),
+      options.envFiles ?? [],
+    );
     repos.push({
       name,
       root,
@@ -430,7 +510,7 @@ export async function planInit(options: {
       envCopy: env.copy,
       envSet: env.set,
     });
-    manualSet.push(...env.manual.map((m) => ({ repo: name, key: m.key, ports: m.ports })));
+    manualSet.push(...env.manual.map((m) => ({ repo: name, ...m })));
   }
 
   const portStep = choosePortStep(model);
@@ -487,18 +567,32 @@ export function renderSlotsYaml(plan: InitPlan): string {
       for (const [key, value] of entries) envLines.push(`        ${q(key)}: ${q(value)}`);
     }
     for (const manual of plan.manualSet.filter((m) => m.repo === repo.name)) {
-      envLines.push(
-        `      # ${manual.key} referenced localhost:${manual.ports.join(", ")} but may hold a secret,`,
-        `      # so the value was not copied. Set it yourself, e.g.:`,
-        `      #   ${q(manual.key)}: ${q(`postgres://user:pass@localhost:{port:${manual.ports[0]}}/db`)}`,
-      );
+      const ports = manual.ports.join(", ");
+      if (manual.reason === "secret") {
+        envLines.push(
+          `      # ${manual.key} referenced localhost:${ports} but may hold a secret,`,
+          `      # so the value was not copied. Set it yourself, e.g.:`,
+          `      #   ${q(manual.key)}: ${q(`postgres://user:pass@localhost:{port:${manual.ports[0]}}/db`)}`,
+        );
+      } else if (manual.reason === "tracked") {
+        envLines.push(
+          `      # ${manual.key} holds localhost:${ports} in ${manual.files.join(", ")}, which the`,
+          `      # clone already ships; 'env.set' is not generated for tracked files (rewriting`,
+          `      # them would dirty every slot). Update the file for each slot yourself.`,
+        );
+      } else {
+        envLines.push(
+          `      # ${manual.key} is defined differently across ${manual.files.join(", ")};`,
+          `      # one 'env.set' value would misroute them. Set it yourself.`,
+        );
+      }
     }
     if (envLines.length > 0) lines.push("    env:", ...envLines);
   }
   return lines.join("\n") + "\n";
 }
 
-function printPlan(plan: InitPlan, configFile: string): void {
+function printPlan(plan: InitPlan, configFile: string, nextArgs: string): void {
   console.log(`Wrote ${configFile}`);
   console.log("repos:");
   for (const repo of plan.repos) {
@@ -515,13 +609,24 @@ function printPlan(plan: InitPlan, configFile: string): void {
   }
   for (const warning of plan.warnings) console.warn(`warning: ${warning}`);
   for (const manual of plan.manualSet) {
-    console.warn(
-      `warning: [${manual.repo}] ${manual.key} holds localhost:${manual.ports.join(", ")} ` +
-        "but may contain a secret; the file comments how to set it",
-    );
+    const where = `[${manual.repo}] ${manual.key} (${manual.files.join(", ")})`;
+    const ports = manual.ports.join(", ");
+    if (manual.reason === "secret") {
+      console.warn(
+        `warning: ${where} holds localhost:${ports} but may contain a secret; ` +
+          "the file comments how to set it",
+      );
+    } else if (manual.reason === "tracked") {
+      console.warn(
+        `warning: ${where} holds localhost:${ports} but the file is tracked; ` +
+          "update it per slot yourself",
+      );
+    } else {
+      console.warn(`warning: ${where} is defined differently across files; set it manually`);
+    }
   }
   console.log("\nNext:");
-  console.log(`  slots up 1 --branch <branch>`);
+  console.log(`  slots up 1${nextArgs} --branch <branch>`);
   console.log("Tell your coding agent (add to AGENTS.md or CLAUDE.md of each repo):");
   console.log(`  ${AGENTS_SNIPPET}`);
 }
@@ -535,9 +640,16 @@ export async function initRun(options: {
   composeFile: string;
   configFile: string;
   cwd: string;
+  /** Service env_file paths from a `--no-env-resolution` config run. */
+  envFiles?: string[];
   force?: boolean | undefined;
 }): Promise<InitPlan> {
   const { configFile } = options;
+  if (canon(configFile) === canon(options.composeFile)) {
+    throw new SlotsError(
+      `${configFile} is also the compose file; 'slots init' cannot write over its own input`,
+    );
+  }
   if (!options.force && existsSync(configFile)) {
     throw new SlotsError(`${configFile} already exists; pass --force to overwrite it`);
   }
@@ -556,7 +668,10 @@ export async function initRun(options: {
     }
     throw error;
   }
-  printPlan(plan, configFile);
+  const configRel = path.relative(canon(options.cwd), canon(configFile));
+  const nextArgs =
+    configRel === "slots.yaml" ? "" : ` --config "${configRel.split(path.sep).join("/")}"`;
+  printPlan(plan, configFile, nextArgs);
   return plan;
 }
 
@@ -570,8 +685,12 @@ export async function init(options: InitOptions = {}): Promise<void> {
   }
   await ensurePrerequisites();
   let model: ComposeModel;
+  let envFiles: string[];
   try {
     model = await composeModel(composeFile);
+    // the resolved model inlines env_file into `environment`; the paths need a second,
+    // unresolved run (missing variables cannot fail that one — nothing is interpolated)
+    envFiles = modelEnvFiles(await composeModelUnresolved(composeFile));
   } catch (error) {
     if (error instanceof ProcessError) {
       throw new SlotsError(
@@ -582,5 +701,5 @@ export async function init(options: InitOptions = {}): Promise<void> {
     }
     throw error;
   }
-  await initRun({ model, composeFile, configFile, cwd, force: options.force });
+  await initRun({ model, composeFile, configFile, cwd, envFiles, force: options.force });
 }

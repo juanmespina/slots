@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -55,12 +63,14 @@ function model(overrides: Partial<ComposeModel> = {}): ComposeModel {
 function plan(
   model_: ComposeModel,
   configFile = path.join(dir, "slots.yaml"),
+  envFiles: string[] = [],
 ): ReturnType<typeof planInit> {
   return planInit({
     model: model_,
     composeFile: path.join(dir, "compose.yaml"),
     configFile,
     cwd: dir,
+    envFiles,
   });
 }
 
@@ -238,10 +248,10 @@ describe("planInit", () => {
     });
     const result = await plan(
       model({
-        services: {
-          api: { build: { context: repo }, env_file: [path.join(repo, "tracked.env")] },
-        },
+        services: { api: { build: { context: repo } } },
       }),
+      path.join(dir, "slots.yaml"),
+      [path.join(repo, "tracked.env")],
     );
     expect(result.repos[0]?.envCopy).toEqual([".env"]);
   });
@@ -252,13 +262,10 @@ describe("planInit", () => {
     writeFileSync(path.join(dir, "outside.env"), "O=1\n");
     const result = await plan(
       model({
-        services: {
-          api: {
-            build: { context: repo },
-            env_file: [path.join(repo, "db.env"), path.join(dir, "outside.env")],
-          },
-        },
+        services: { api: { build: { context: repo } } },
       }),
+      path.join(dir, "slots.yaml"),
+      [path.join(repo, "db.env"), path.join(dir, "outside.env")],
     );
     expect(result.repos[0]?.envCopy).toEqual(["db.env"]);
   });
@@ -289,14 +296,33 @@ describe("planInit", () => {
     expect(result.repos[0]?.envSet).toEqual({
       API_URL: "http://localhost:{port:8080}/api",
     });
-    expect(result.manualSet).toEqual([{ repo: "proj", key: "DB_URL", ports: [5432] }]);
+    expect(result.manualSet).toEqual([
+      { repo: "proj", key: "DB_URL", ports: [5432], reason: "secret", files: [".env"] },
+    ]);
     const yaml = renderSlotsYaml(result);
     expect(yaml).not.toContain("s3cr3t");
     expect(yaml).toContain("{port:8080}");
     expect(yaml).toContain("DB_URL");
   });
 
-  it("derives {port:N} templates from a tracked env file too", async () => {
+  it("holds back a query-string credential as a comment", async () => {
+    const repo = makeRepo("proj", { ".gitignore": ".env\n" });
+    writeFileSync(path.join(repo, ".env"), "API_URL=http://localhost:8080/cb?api_key=letmein\n");
+    const result = await plan(
+      model({
+        services: {
+          api: { build: { context: repo }, ports: [{ target: 80, published: "8080" }] },
+        },
+      }),
+    );
+    expect(result.repos[0]?.envSet).toEqual({});
+    expect(result.manualSet).toEqual([
+      { repo: "proj", key: "API_URL", ports: [8080], reason: "secret", files: [".env"] },
+    ]);
+    expect(renderSlotsYaml(result)).not.toContain("letmein");
+  });
+
+  it("does not generate env.set for a tracked env file", async () => {
     const repo = makeRepo("proj", { ".env": "API_URL=http://localhost:8080/x\n" });
     const result = await plan(
       model({
@@ -306,7 +332,58 @@ describe("planInit", () => {
       }),
     );
     expect(result.repos[0]?.envCopy).toEqual([]);
-    expect(result.repos[0]?.envSet).toEqual({ API_URL: "http://localhost:{port:8080}/x" });
+    expect(result.repos[0]?.envSet).toEqual({});
+    expect(result.manualSet).toEqual([
+      { repo: "proj", key: "API_URL", ports: [8080], reason: "tracked", files: [".env"] },
+    ]);
+  });
+
+  it("demotes every env.set key when the root .env is tracked", async () => {
+    const repo = makeRepo("proj", { ".env": "PLAIN=1\n", ".gitignore": "api.env\n" });
+    writeFileSync(path.join(repo, "api.env"), "API_URL=http://localhost:8080/x\n");
+    const result = await plan(
+      model({
+        services: {
+          api: { build: { context: repo }, ports: [{ target: 80, published: "8080" }] },
+        },
+      }),
+      path.join(dir, "slots.yaml"),
+      [path.join(repo, "api.env")],
+    );
+    expect(result.repos[0]?.envCopy).toEqual(["api.env"]);
+    expect(result.repos[0]?.envSet).toEqual({});
+    expect(result.manualSet[0]).toMatchObject({ key: "API_URL", reason: "tracked" });
+  });
+
+  it("does not pick a side when files disagree on a key", async () => {
+    const repo = makeRepo("proj", { ".gitignore": ".env\nworker.env\n" });
+    writeFileSync(path.join(repo, ".env"), "API_URL=http://localhost:8080/api\n");
+    writeFileSync(path.join(repo, "worker.env"), "API_URL=http://localhost:9090/jobs\n");
+    const result = await plan(
+      model({
+        services: {
+          api: {
+            build: { context: repo },
+            ports: [
+              { target: 80, published: "8080" },
+              { target: 81, published: "9090" },
+            ],
+          },
+        },
+      }),
+      path.join(dir, "slots.yaml"),
+      [path.join(repo, "worker.env")],
+    );
+    expect(result.repos[0]?.envSet).toEqual({});
+    expect(result.manualSet).toEqual([
+      {
+        repo: "proj",
+        key: "API_URL",
+        ports: [8080, 9090],
+        reason: "conflict",
+        files: [".env", "worker.env"],
+      },
+    ]);
   });
 
   it("discovers the .env next to a compose file inside a repo subfolder", async () => {
@@ -387,6 +464,23 @@ describe("warnings", () => {
       `${path.join(dir, "data")} does not exist (a build context or bind mount source)`,
     );
   });
+
+  it("warns when a bind source reaches the repo through a link", async () => {
+    const repo = makeRepo("proj", { "app/x.txt": "x" });
+    const link = path.join(dir, "proj-link");
+    symlinkSync(repo, link, process.platform === "win32" ? "junction" : "dir");
+    const result = await plan(
+      model({
+        services: {
+          api: {
+            build: { context: repo },
+            volumes: [{ type: "bind", source: path.join(link, "app"), target: "/app" }],
+          },
+        },
+      }),
+    );
+    expect(result.warnings.join("\n")).toContain("resolves to");
+  });
 });
 
 describe("initRun", () => {
@@ -463,6 +557,33 @@ describe("initRun", () => {
     expect(out).toContain("slots up 1 --branch <branch>");
     expect(out).toContain("slots context");
     expect(warned).toEqual([]);
+  });
+
+  it("refuses --config that names the compose file itself", async () => {
+    const compose = path.join(dir, "compose.yaml");
+    await expect(
+      initRun({
+        model: model({ services: {} }),
+        composeFile: compose,
+        configFile: compose,
+        cwd: dir,
+        force: true,
+      }),
+    ).rejects.toThrow(/cannot write over its own input/);
+    expect(readFileSync(compose, "utf8")).toBe("services: {}\n");
+  });
+
+  it("suggests --config in the next command for a custom config path", async () => {
+    const logged: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line) => void logged.push(String(line)));
+    const repo = makeRepo("proj", { "app/x.txt": "x" });
+    await initRun({
+      model: model({ services: { api: { build: { context: repo } } } }),
+      composeFile: path.join(dir, "compose.yaml"),
+      configFile: path.join(dir, "config", "slots.dev.yaml"),
+      cwd: dir,
+    });
+    expect(logged.join("\n")).toContain('slots up 1 --config "config/slots.dev.yaml" --branch');
   });
 });
 
