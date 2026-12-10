@@ -455,6 +455,8 @@ async function upUnlocked(
               .filter(([, state]) => ["running", "paused"].includes(state))
               .map(([name]) => name),
           ]);
+    // running services outside this up whose generated environment may have changed
+    const rewrittenRunning: string[] = [];
     if (config.rewriteComposePorts) {
       const ports = new Set(
         publishedPorts(model)
@@ -497,8 +499,8 @@ async function upUnlocked(
         }
       }
       // a running service this up does not start keeps its live environment even
-      // though the generated file now points it at the slot's services (compose
-      // does not recreate it) — say so, or file and container silently disagree
+      // though the generated file now points it at the slot's services, so it gets
+      // recreated after the up (compose leaves it alone when its config is unchanged)
       if (starting !== null) {
         for (const [name, service] of Object.entries(model.services)) {
           if (starting.has(name) || !publishing?.has(name)) continue;
@@ -507,10 +509,7 @@ async function upUnlocked(
             environmentPortRefs(service.environment, ports, new Set(overrides.keys()), true)
               .length > 0
           ) {
-            console.warn(
-              `service '${name}' is already running with its previous environment; ` +
-                `the rewritten values reach it on its next 'slots up ${slot} ${name}'`,
-            );
+            rewrittenRunning.push(name);
           }
         }
       }
@@ -574,8 +573,29 @@ async function upUnlocked(
         { cwd: slotPaths.root, ...(bakeOff ? { env: BAKE_ENTITLEMENTS_OFF } : {}) },
       );
 
+      if (rewrittenRunning.length > 0) {
+        console.log(
+          `recreating ${rewrittenRunning.map((name) => `'${name}'`).join(", ")} if its rewritten environment changed`,
+        );
+        await stream(
+          ...compose(
+            slotPaths.project,
+            [slotPaths.composeFile],
+            ["up", "-d", "--no-deps", "--no-build", ...rewrittenRunning],
+            config,
+          ),
+          { cwd: slotPaths.root },
+        );
+      }
+
       const noWait = waitExclusions(config);
-      await waitUntilHealthy(slotPaths, slotModel, starting, noWait, config);
+      await waitUntilHealthy(
+        slotPaths,
+        slotModel,
+        starting === null ? null : new Set([...starting, ...rewrittenRunning]),
+        noWait,
+        config,
+      );
       await warnUnhealthy(slotPaths, noWait, config);
     } catch (error) {
       console.log(`\nslot ${slot} did not come up. Its folders and ports:`);

@@ -260,7 +260,7 @@ describe.skipIf(!dockerAvailable)("up", () => {
     }
   });
 
-  it("warns when a running service's rewritten environment applies only on its next up", async () => {
+  it("recreates a running service whose rewritten environment changed on a partial up", async () => {
     const base = await freePort();
     const dbPort = await freePort();
     writeFileSync(
@@ -269,25 +269,30 @@ describe.skipIf(!dockerAvailable)("up", () => {
     );
     const api = makeCheckout("wta");
     const web = makeCheckout("wtw");
-    const stderr = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const liveDsn = (): string =>
+      execFileSync(
+        "docker",
+        ["inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", "unit-slot1-web-1"],
+        { encoding: "utf8" },
+      )
+        .split("\n")
+        .find((line) => line.startsWith("DSN=")) ?? "";
     try {
       // web alone: its DSN keeps the main-stack port (db is not publishing yet)
       await up(context("rewriteComposePorts: true\n"), 1, {
         worktrees: [`api=${api}`, `web=${web}`],
         services: ["web"],
       });
-      stderr.mockClear();
-      // db joins: the generated file repoints web's DSN at the slot's db, but the
-      // live web container keeps its old environment — the warning has to say so
+      expect(liveDsn()).toBe(`DSN=postgres://u@127.0.0.1:${dbPort}/x`);
+      // db joins: the generated file repoints web's DSN at the slot's db, and the live
+      // web container has to follow instead of keeping the main-stack port
       await up(context("rewriteComposePorts: true\n"), 1, {
         worktrees: [`api=${api}`, `web=${web}`],
         services: ["db"],
       });
-      expect(stderr.mock.calls.flat().join(" ")).toContain(
-        "service 'web' is already running with its previous environment",
-      );
+      const port = Number(/127\.0\.0\.1:(\d+)\//.exec(liveDsn())?.[1]);
+      expect(port).toBeGreaterThan(dbPort);
     } finally {
-      stderr.mockRestore();
       await down(context(), 1, true).catch(() => {});
     }
   });
