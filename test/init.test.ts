@@ -356,11 +356,14 @@ describe("planInit", () => {
   });
 
   it("does not pick a side when files disagree on a key", async () => {
-    const repo = makeRepo("proj", { ".gitignore": ".env\nworker.env\n" });
+    const repo = makeRepo("proj", {
+      ".gitignore": ".env\ndeploy/.env\n",
+      "deploy/compose.yaml": "services: {}\n",
+    });
     writeFileSync(path.join(repo, ".env"), "API_URL=http://localhost:8080/api\n");
-    writeFileSync(path.join(repo, "worker.env"), "API_URL=http://localhost:9090/jobs\n");
-    const result = await plan(
-      model({
+    writeFileSync(path.join(repo, "deploy", ".env"), "API_URL=http://localhost:9090/jobs\n");
+    const result = await planInit({
+      model: model({
         services: {
           api: {
             build: { context: repo },
@@ -371,9 +374,10 @@ describe("planInit", () => {
           },
         },
       }),
-      path.join(dir, "slots.yaml"),
-      [path.join(repo, "worker.env")],
-    );
+      composeFile: path.join(repo, "deploy", "compose.yaml"),
+      configFile: path.join(dir, "slots.yaml"),
+      cwd: dir,
+    });
     expect(result.repos[0]?.envSet).toEqual({});
     expect(result.manualSet).toEqual([
       {
@@ -381,10 +385,98 @@ describe("planInit", () => {
         key: "API_URL",
         ports: [8080, 9090],
         reason: "conflict",
-        files: [".env", "worker.env"],
+        files: [".env", "deploy/.env"],
       },
     ]);
   });
+
+  it("does not generate env.set for values env_file inlines into the container", async () => {
+    const repo = makeRepo("proj", { ".gitignore": "web.env\n" });
+    writeFileSync(path.join(repo, "web.env"), "PUBLIC_URL=http://localhost:8080\n");
+    const result = await plan(
+      model({
+        services: {
+          api: { build: { context: repo }, ports: [{ target: 80, published: "8080" }] },
+        },
+      }),
+      path.join(dir, "slots.yaml"),
+      [path.join(repo, "web.env")],
+    );
+    expect(result.repos[0]?.envCopy).toEqual(["web.env"]);
+    expect(result.repos[0]?.envSet).toEqual({});
+    expect(result.manualSet).toEqual([
+      {
+        repo: "proj",
+        key: "PUBLIC_URL",
+        ports: [8080],
+        reason: "inlined",
+        files: ["web.env"],
+      },
+    ]);
+  });
+
+  it("does not generate env.set for keys environment interpolates", async () => {
+    const repo = makeRepo("proj", { ".gitignore": ".env\n" });
+    writeFileSync(path.join(repo, ".env"), "API_URL=http://localhost:8080\n");
+    const result = await planInit({
+      model: model({
+        services: {
+          api: { build: { context: repo }, ports: [{ target: 80, published: "8080" }] },
+        },
+      }),
+      composeFile: path.join(dir, "compose.yaml"),
+      configFile: path.join(dir, "slots.yaml"),
+      cwd: dir,
+      inlinedKeys: new Set(["API_URL"]),
+    });
+    expect(result.repos[0]?.envSet).toEqual({});
+    expect(result.manualSet).toEqual([
+      {
+        repo: "proj",
+        key: "API_URL",
+        ports: [8080],
+        reason: "inlined",
+        files: [".env"],
+      },
+    ]);
+  });
+
+  it("writes a loadable file when only env comments remain", async () => {
+    const repo = makeRepo("proj", { ".env": "API_URL=http://localhost:8080/x\n" });
+    const configFile = path.join(dir, "slots.yaml");
+    const result = await plan(
+      model({
+        services: {
+          api: { build: { context: repo }, ports: [{ target: 80, published: "8080" }] },
+        },
+      }),
+      configFile,
+    );
+    writeFileSync(configFile, renderSlotsYaml(result));
+    expect(() => loadConfig(configFile)).not.toThrow();
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "copies an ignored .env symlink under its own name",
+    async () => {
+      const repo = makeRepo("proj", {
+        ".gitignore": ".env\n",
+        "config/local.env": "API_URL=http://localhost:8080\n",
+      });
+      symlinkSync(path.join(repo, "config", "local.env"), path.join(repo, ".env"), "file");
+      const result = await plan(
+        model({
+          services: {
+            api: { build: { context: repo }, ports: [{ target: 80, published: "8080" }] },
+          },
+        }),
+      );
+      expect(result.repos[0]?.envCopy).toEqual([".env"]);
+      expect(result.repos[0]?.envSet).toEqual({
+        API_URL: "http://localhost:{port:8080}",
+      });
+    },
+  );
 
   it("discovers the .env next to a compose file inside a repo subfolder", async () => {
     const repo = makeRepo("proj", {

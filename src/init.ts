@@ -61,14 +61,16 @@ export interface InitPlan {
   /**
    * env.set entries held back from the file because writing them is unsafe: the value
    * may hold a secret ("secret"), it lives in a file the clone already ships ("tracked",
-   * a rewrite would dirty every slot), or the key differs across files ("conflict", one
-   * shared value would misroute them). Rendered as comments and printed as warnings.
+   * a rewrite would dirty every slot), the key differs across files ("conflict", one
+   * shared value would misroute them), or it reaches the container inlined from the
+   * main checkout's `env_file`/`${VAR}` interpolation before `up` can rewrite it
+   * ("inlined"). Rendered as comments and printed as warnings.
    */
   manualSet: {
     repo: string;
     key: string;
     ports: number[];
-    reason: "secret" | "tracked" | "conflict";
+    reason: "secret" | "tracked" | "conflict" | "inlined";
     files: string[];
   }[];
   warnings: string[];
@@ -248,6 +250,26 @@ function modelEnvFiles(model: ComposeModel): string[] {
   return files;
 }
 
+/**
+ * Keys that `environment` entries interpolate (`${KEY}` / `$KEY`) in the unresolved model:
+ * the resolved model inlines them from the main checkout, so 'env.set' cannot reach them.
+ */
+export function interpolatedEnvKeys(model: ComposeModel): Set<string> {
+  const keys = new Set<string>();
+  for (const service of Object.values(model.services)) {
+    const env = service.environment;
+    const values = Array.isArray(env)
+      ? env.filter((v): v is string => typeof v === "string").map((v) => v.split("=")[1] ?? "")
+      : Object.values(asObject(env) ?? {}).map((v) => String(v));
+    for (const value of values) {
+      for (const match of value.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)) {
+        keys.add(match[1] as string);
+      }
+    }
+  }
+  return keys;
+}
+
 /** `abs` as a `/`-separated path inside `root`, or null when it lies outside. */
 function insideRepoRel(root: string, abs: string): string | null {
   const rel = path.relative(root, abs);
@@ -293,7 +315,7 @@ interface EnvPlan {
   manual: {
     key: string;
     ports: number[];
-    reason: "secret" | "tracked" | "conflict";
+    reason: "secret" | "tracked" | "conflict" | "inlined";
     files: string[];
   }[];
 }
@@ -318,28 +340,41 @@ async function discoverEnv(
   published: ReadonlySet<number>,
   composeDir: string,
   envFiles: string[],
+  inlinedKeys: ReadonlySet<string>,
 ): Promise<EnvPlan> {
   const copy: string[] = [];
-  const found: { rel: string; tracked: boolean }[] = [];
-  const seen = new Set<string>();
-  const add = async (abs: string): Promise<void> => {
-    const rel = insideRepoRel(root, canon(abs));
-    if (rel === null || seen.has(rel)) return;
-    seen.add(rel);
+  // `inlined` marks files a service `env_file` inlines into the container environment
+  // when 'compose config' runs — 'env.set' rewrites files but cannot reach those values
+  const found: { rel: string; tracked: boolean; inlined: boolean }[] = [];
+  const add = async (abs: string, inlined = false): Promise<void> => {
+    // keep the in-repo spelling for the copy name (a bind mounts `.env`, not the target
+    // its symlink points at); the canonical path only validates the target stays inside
+    const spelled = insideRepoRel(root, abs);
+    const real = insideRepoRel(root, canon(abs));
+    if (real === null) return;
+    const rel = spelled ?? real;
+    const existing = found.find((file) => file.rel === rel);
+    if (existing) {
+      existing.inlined ||= inlined;
+      return;
+    }
     const file = path.join(root, rel);
     if (!existsSync(file) || !statSync(file).isFile()) return;
     const tracked = !(await needsCopy(root, rel));
-    found.push({ rel, tracked });
+    found.push({ rel, tracked, inlined });
     if (!tracked) copy.push(rel);
   };
   await add(path.join(root, ".env"));
   // the project `.env` sits next to the compose file, which can live in a repo subfolder
   await add(path.join(composeDir, ".env"));
-  for (const abs of envFiles) await add(abs);
+  for (const abs of envFiles) await add(abs, true);
 
   const keyPorts = new Map<string, Set<number>>();
-  const owners = new Map<string, { rel: string; value: string; tracked: boolean }[]>();
-  for (const { rel, tracked } of found) {
+  const owners = new Map<
+    string,
+    { rel: string; value: string; tracked: boolean; inlined: boolean }[]
+  >();
+  for (const { rel, tracked, inlined } of found) {
     const text = await readFile(path.join(root, rel), "utf8");
     for (const { key, port } of findPortReferences(text, published, new Set())) {
       const ports = keyPorts.get(key) ?? new Set<number>();
@@ -348,7 +383,7 @@ async function discoverEnv(
     }
     for (const [key, value] of parseEnvFile(text)) {
       const list = owners.get(key) ?? [];
-      list.push({ rel, value, tracked });
+      list.push({ rel, value, tracked, inlined });
       owners.set(key, list);
     }
   }
@@ -366,11 +401,13 @@ async function discoverEnv(
     const reason =
       rootEnvTracked || sources.every((source) => source.tracked)
         ? ("tracked" as const)
-        : values.size > 1
-          ? ("conflict" as const)
-          : CREDENTIAL_VALUE.test(sources[0]?.value ?? "")
-            ? ("secret" as const)
-            : null;
+        : inlinedKeys.has(key) || sources.some((source) => source.inlined)
+          ? ("inlined" as const)
+          : values.size > 1
+            ? ("conflict" as const)
+            : CREDENTIAL_VALUE.test(sources[0]?.value ?? "")
+              ? ("secret" as const)
+              : null;
     if (reason !== null) {
       manual.push({ key, ports: [...ports], reason, files });
       continue;
@@ -415,6 +452,8 @@ export async function planInit(options: {
   /** Service env_file paths; the resolved model inlines them, so they come from a
    * `--no-env-resolution` config run. */
   envFiles?: string[];
+  /** Keys `environment` entries interpolate (`${KEY}`), per the unresolved model. */
+  inlinedKeys?: ReadonlySet<string>;
 }): Promise<InitPlan> {
   const { composeFile, configFile } = options;
   const model = canonicalizeModel(options.model);
@@ -501,6 +540,7 @@ export async function planInit(options: {
       published,
       path.dirname(composeAbs),
       options.envFiles ?? [],
+      options.inlinedKeys ?? new Set(),
     );
     repos.push({
       name,
@@ -555,39 +595,51 @@ export function renderSlotsYaml(plan: InitPlan): string {
       `    path: ${q(repo.path)} # main checkout; only read`,
       `    branchFrom: ${q(repo.branchFrom)} # start point when the slot branch does not exist`,
     );
-    const envLines: string[] = [];
+    const envEntries: string[] = [];
     if (repo.envCopy.length > 0) {
-      envLines.push(
+      envEntries.push(
         `      copy: [${repo.envCopy.map(q).join(", ")}] # untracked files copied into the clone when missing`,
       );
     }
     const entries = Object.entries(repo.envSet);
     if (entries.length > 0) {
-      envLines.push("      set: # KEY=value lines written into <repo>/.env on every 'up'");
-      for (const [key, value] of entries) envLines.push(`        ${q(key)}: ${q(value)}`);
+      envEntries.push("      set: # KEY=value lines written into <repo>/.env on every 'up'");
+      for (const [key, value] of entries) envEntries.push(`        ${q(key)}: ${q(value)}`);
     }
+    const envComments: string[] = [];
     for (const manual of plan.manualSet.filter((m) => m.repo === repo.name)) {
       const ports = manual.ports.join(", ");
       if (manual.reason === "secret") {
-        envLines.push(
-          `      # ${manual.key} referenced localhost:${ports} but may hold a secret,`,
-          `      # so the value was not copied. Set it yourself, e.g.:`,
-          `      #   ${q(manual.key)}: ${q(`postgres://user:pass@localhost:{port:${manual.ports[0]}}/db`)}`,
+        envComments.push(
+          `# ${manual.key} referenced localhost:${ports} but may hold a secret,`,
+          `# so the value was not copied. Set it yourself, e.g.:`,
+          `#   ${q(manual.key)}: ${q(`postgres://user:pass@localhost:{port:${manual.ports[0]}}/db`)}`,
         );
       } else if (manual.reason === "tracked") {
-        envLines.push(
-          `      # ${manual.key} holds localhost:${ports} in ${manual.files.join(", ")}, which the`,
-          `      # clone already ships; 'env.set' is not generated for tracked files (rewriting`,
-          `      # them would dirty every slot). Update the file for each slot yourself.`,
+        envComments.push(
+          `# ${manual.key} holds localhost:${ports} in ${manual.files.join(", ")}, which the`,
+          `# clone already ships; 'env.set' is not generated for tracked files (rewriting`,
+          `# them would dirty every slot). Update the file for each slot yourself.`,
+        );
+      } else if (manual.reason === "inlined") {
+        envComments.push(
+          `# ${manual.key} reaches the container inlined from ${manual.files.join(", ")} when`,
+          `# 'compose config' runs, before 'env.set' can rewrite it. To shift its port, mount`,
+          `# the file for the app to read or set the value per slot.`,
         );
       } else {
-        envLines.push(
-          `      # ${manual.key} is defined differently across ${manual.files.join(", ")};`,
-          `      # one 'env.set' value would misroute them. Set it yourself.`,
+        envComments.push(
+          `# ${manual.key} is defined differently across ${manual.files.join(", ")};`,
+          `# one 'env.set' value would misroute them. Set it yourself.`,
         );
       }
     }
-    if (envLines.length > 0) lines.push("    env:", ...envLines);
+    if (envEntries.length > 0) {
+      // an 'env:' with only comments parses as null and loadConfig rejects it
+      lines.push("    env:", ...envEntries, ...envComments.map((c) => `      ${c}`));
+    } else {
+      lines.push(...envComments.map((c) => `    ${c}`));
+    }
   }
   return lines.join("\n") + "\n";
 }
@@ -621,6 +673,11 @@ function printPlan(plan: InitPlan, configFile: string, nextArgs: string): void {
         `warning: ${where} holds localhost:${ports} but the file is tracked; ` +
           "update it per slot yourself",
       );
+    } else if (manual.reason === "inlined") {
+      console.warn(
+        `warning: ${where} holds localhost:${ports} but the container gets it inlined ` +
+          "before 'env.set' can rewrite it; set it per slot yourself",
+      );
     } else {
       console.warn(`warning: ${where} is defined differently across files; set it manually`);
     }
@@ -642,6 +699,10 @@ export async function initRun(options: {
   cwd: string;
   /** Service env_file paths from a `--no-env-resolution` config run. */
   envFiles?: string[];
+  /** Keys `environment` entries interpolate (`${KEY}`), per the unresolved model. */
+  inlinedKeys?: ReadonlySet<string>;
+  /** Extra warnings merged into the plan before it is printed. */
+  extraWarnings?: string[];
   force?: boolean | undefined;
 }): Promise<InitPlan> {
   const { configFile } = options;
@@ -654,6 +715,7 @@ export async function initRun(options: {
     throw new SlotsError(`${configFile} already exists; pass --force to overwrite it`);
   }
   const plan = await planInit(options);
+  plan.warnings.push(...(options.extraWarnings ?? []));
   await mkdir(path.dirname(configFile), { recursive: true });
   try {
     const handle = await open(configFile, options.force ? "w" : "wx");
@@ -685,12 +747,8 @@ export async function init(options: InitOptions = {}): Promise<void> {
   }
   await ensurePrerequisites();
   let model: ComposeModel;
-  let envFiles: string[];
   try {
     model = await composeModel(composeFile);
-    // the resolved model inlines env_file into `environment`; the paths need a second,
-    // unresolved run (missing variables cannot fail that one — nothing is interpolated)
-    envFiles = modelEnvFiles(await composeModelUnresolved(composeFile));
   } catch (error) {
     if (error instanceof ProcessError) {
       throw new SlotsError(
@@ -701,5 +759,31 @@ export async function init(options: InitOptions = {}): Promise<void> {
     }
     throw error;
   }
-  await initRun({ model, composeFile, configFile, cwd, envFiles, force: options.force });
+  // the resolved model inlines env_file into `environment`; the paths need a second,
+  // unresolved run. Compose < 2.35 lacks the flag — degrade to a warning, not a failure.
+  let envFiles: string[] = [];
+  let inlinedKeys: Set<string> = new Set();
+  const extraWarnings: string[] = [];
+  try {
+    const unresolved = await composeModelUnresolved(composeFile);
+    envFiles = modelEnvFiles(unresolved);
+    inlinedKeys = interpolatedEnvKeys(unresolved);
+  } catch (error) {
+    const stderr = error instanceof ProcessError ? error.stderr : String(error);
+    if (!/no-env-resolution|unknown (shorthand )?flag/i.test(stderr)) throw error;
+    extraWarnings.push(
+      "service env files were not discovered: 'compose config --no-env-resolution' needs " +
+        "Docker Compose >= 2.35 — update Compose or list env files in 'env.copy' yourself",
+    );
+  }
+  await initRun({
+    model,
+    composeFile,
+    configFile,
+    cwd,
+    envFiles,
+    inlinedKeys,
+    extraWarnings,
+    force: options.force,
+  });
 }
