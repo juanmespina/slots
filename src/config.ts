@@ -33,8 +33,8 @@ const fileOrFiles = z.union([z.string().min(1), z.array(z.string().min(1)).min(1
 
 // The files Compose loads when `compose:` is not set, in preference order: the first
 // existing base name plus the first existing override name (verified against
-// `docker compose config`; notably `.yml` beats `.yaml` inside each family, and the
-// override need not share the base's family).
+// `docker compose config`: the override need not share the base's family, and within
+// the docker-compose.* names `.yml` beats `.yaml` — unlike the compose.* bases).
 const COMPOSE_BASE_NAMES = [
   "compose.yaml",
   "compose.yml",

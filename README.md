@@ -99,12 +99,13 @@ Full `slots.yaml` with every key:
 ```yaml
 name: shop # Compose project prefix (lowercase)
 compose: ./docker-compose.yml # one file, or a list merged in order like -f;
-# omit it to use compose.yaml/.yml or docker-compose.yaml/.yml plus its
-# *.override.yaml/.yml companion, like `docker compose` without -f
+# omit it and the first compose.yaml/.yml or docker-compose.yml/.yaml is used
+# plus the first *.override.yml/.yaml found, like `docker compose` without -f
 profiles: [] # Compose profiles, passed as --profile to every compose call
-envFile: [] # one file or a list, passed as --env-file to compose config/up/start
+envFile: [] # one file or a list, passed as --env-file to every compose call
 waitTimeout: 120s # how long `up`/`start` wait for healthy services (units s/m/h)
 rewriteComposePorts: false # also rewrite host-facing ports in service environment
+# (not wildcard listen addresses like 0.0.0.0, and never env.set/services.<name>.env values)
 maxSlots: 3
 portStep: 100 # slot N publishes port + N * portStep (3800 -> 4000 in slot 2)
 slotsDir: ~/.slots # clones and generated files; keep it outside synced folders
