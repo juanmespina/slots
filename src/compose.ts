@@ -1,4 +1,5 @@
 import path from "node:path";
+import { shiftValuePorts, shiftablePortReferences, valuePortReferences } from "./env.ts";
 
 type Json = Record<string, unknown>;
 
@@ -35,6 +36,22 @@ export interface SlotComposeOptions {
   /** Memory cap for every service (docker size like "2g"); per-service values win. */
   memory?: string | undefined;
   serviceMemory?: Record<string, string>;
+  /**
+   * Environment values set on a service after its repo environment, already template-
+   * rendered for this slot (`slots.yaml` `services.<name>.env`).
+   */
+  serviceEnvironment?: Record<string, Record<string, string>>;
+  /**
+   * Move host-facing port references in service environment by the slot offset (the
+   * `rewriteComposePorts` opt-in; off by default because it edits declared values).
+   */
+  rewriteEnvPorts?: boolean;
+  /**
+   * The services whose published ports environment rewriting may move (default: all).
+   * A service that is not started this `up` keeps its env pointing at the unshifted
+   * port, where the main stack's container still listens.
+   */
+  rewritePortServices?: ReadonlySet<string> | undefined;
 }
 
 export class ComposeError extends Error {
@@ -208,8 +225,8 @@ function mapWatch(service: Json, repos: SlotRepo[]): void {
   }
 }
 
-// runs on the unmapped service: a worktree repo's values go to the services that use its code
-function addRepoEnvironment(service: Json, repos: SlotRepo[]): void {
+/** The repos whose code a service builds from or bind-mounts (main-checkout paths). */
+export function serviceRepos(service: Json, repos: SlotRepo[]): SlotRepo[] {
   const build = asObject(service.build);
   const paths = [typeof build?.context === "string" ? build.context : null];
   for (const volume of Array.isArray(service.volumes) ? service.volumes : []) {
@@ -218,21 +235,104 @@ function addRepoEnvironment(service: Json, repos: SlotRepo[]): void {
       paths.push(typeof object.source === "string" ? object.source : null);
   }
   const used = new Set(paths.flatMap((p) => (p === null ? [] : [findRepo(p, repos)?.repo])));
-  for (const repo of used) {
-    if (!repo?.environment || Object.keys(repo.environment).length === 0) continue;
-    // environment may be a mapping or a list of KEY=value entries; keep the existing form
-    if (Array.isArray(service.environment)) {
-      const keys = new Set(Object.keys(repo.environment));
-      service.environment = [
-        ...(service.environment as unknown[]).filter(
-          (entry) => !keys.has(String(entry).split("=")[0] ?? ""),
-        ),
-        ...Object.entries(repo.environment).map(([key, value]) => `${key}=${value}`),
-      ];
-    } else {
-      service.environment = { ...asObject(service.environment), ...repo.environment };
+  return [...used].filter((repo): repo is SlotRepo => repo !== undefined);
+}
+
+// environment may be a mapping or a list of KEY=value entries; keep the existing form.
+// `$` becomes `$$`: the resolved model round-trips through `docker compose config`,
+// which escapes it the same way, but these values are merged after that call — a
+// literal `$` (a bcrypt `$2b$12$…` hash) would be re-interpolated as a variable
+// reference when Compose loads the generated file.
+function mergeEnvironment(service: Json, values: Record<string, string>): void {
+  const escaped = Object.fromEntries(
+    // "$$" in a replacement string is the escape for a literal "$" — a function
+    // replacer returns the doubled sign verbatim instead
+    Object.entries(values).map(([key, value]) => [key, value.replaceAll("$", () => "$$")]),
+  );
+  if (Object.keys(escaped).length === 0) return;
+  if (Array.isArray(service.environment)) {
+    const keys = new Set(Object.keys(escaped));
+    service.environment = [
+      ...(service.environment as unknown[]).filter(
+        (entry) => !keys.has(String(entry).split("=")[0] ?? ""),
+      ),
+      ...Object.entries(escaped).map(([key, value]) => `${key}=${value}`),
+    ];
+  } else {
+    service.environment = { ...asObject(service.environment), ...escaped };
+  }
+}
+
+// runs on the unmapped service: a worktree repo's values go to the services that use its code
+function addRepoEnvironment(service: Json, repos: SlotRepo[]): void {
+  for (const repo of serviceRepos(service, repos)) {
+    mergeEnvironment(service, repo.environment ?? {});
+  }
+}
+
+// moves host-facing port references that name a port the slot shifts; a bare KEY entry
+// (value taken from the shell) has no literal to rewrite, and keys in `skip` are left
+// alone — an explicit env.set / services.<name>.env value is authoritative (it may pin
+// the base port on purpose, e.g. for `slots focus`)
+function shiftEnvironment(
+  service: Json,
+  ports: ReadonlySet<number>,
+  offset: number,
+  skip: ReadonlySet<string> = new Set(),
+): void {
+  const env = service.environment;
+  if (Array.isArray(env)) {
+    service.environment = env.map((entry) => {
+      if (typeof entry !== "string") return entry;
+      const separator = entry.indexOf("=");
+      if (separator === -1 || skip.has(entry.slice(0, separator))) return entry;
+      return (
+        entry.slice(0, separator + 1) + shiftValuePorts(entry.slice(separator + 1), ports, offset)
+      );
+    });
+    return;
+  }
+  const object = asObject(env);
+  if (!object) return;
+  for (const [key, value] of Object.entries(object)) {
+    if (!skip.has(key) && typeof value === "string") {
+      object[key] = shiftValuePorts(value, ports, offset);
     }
   }
+}
+
+/**
+ * The keys of a service `environment` (mapping or KEY=value list) whose value puts one of
+ * `ports` behind a host-facing address, once per key and port. Keys in `skip` are ignored
+ * (an override replaces the value, so it is scanned there instead). With `shiftableOnly`
+ * only references shiftValuePorts would move are reported (wildcard listen addresses like
+ * `0.0.0.0:3000` are excluded). Key and port only, never values, so callers can print
+ * them safely.
+ */
+export function environmentPortRefs(
+  environment: unknown,
+  ports: ReadonlySet<number>,
+  skip: ReadonlySet<string> = new Set(),
+  shiftableOnly = false,
+): { key: string; port: number }[] {
+  const refs = shiftableOnly ? shiftablePortReferences : valuePortReferences;
+  const found = new Map<string, { key: string; port: number }>();
+  const scan = (key: string, value: unknown) => {
+    if (skip.has(key) || typeof value !== "string") return;
+    for (const port of refs(value, ports)) {
+      found.set(`${key}:${port}`, { key, port });
+    }
+  };
+  if (Array.isArray(environment)) {
+    for (const entry of environment) {
+      if (typeof entry !== "string") continue;
+      const separator = entry.indexOf("=");
+      if (separator !== -1) scan(entry.slice(0, separator), entry.slice(separator + 1));
+    }
+  } else {
+    for (const [key, value] of Object.entries(asObject(environment) ?? {})) scan(key, value);
+  }
+  return [...found.values()];
 }
 
 export interface PublishedPort {
@@ -347,6 +447,18 @@ export function toSlotCompose(model: ComposeModel, options: SlotComposeOptions):
   const result = structuredClone(model);
   result.name = options.projectName;
   const offset = options.slot * options.portStep;
+  // a compose extension field (compose ignores `x-*`): lets `slots focus` recover the
+  // base ports even when slots.yaml's portStep changed since this model was generated
+  result["x-slots"] = { slot: options.slot, portStep: options.portStep };
+  const basePorts = new Set(
+    publishedPorts(model)
+      .filter(
+        (entry) =>
+          options.rewritePortServices === undefined ||
+          options.rewritePortServices.has(entry.service),
+      )
+      .map((entry) => entry.port),
+  );
 
   for (const [name, service] of Object.entries(result.services)) {
     delete service.container_name;
@@ -377,7 +489,16 @@ export function toSlotCompose(model: ComposeModel, options: SlotComposeOptions):
         }
       }
     }
+    // keys an override owns: rewriting them would fight the explicit value
+    const overrideKeys = new Set([
+      ...serviceRepos(service, options.repos).flatMap((repo) =>
+        Object.keys(repo.environment ?? {}),
+      ),
+      ...Object.keys(options.serviceEnvironment?.[name] ?? {}),
+    ]);
     addRepoEnvironment(service, options.repos);
+    mergeEnvironment(service, options.serviceEnvironment?.[name] ?? {});
+    if (options.rewriteEnvPorts) shiftEnvironment(service, basePorts, offset, overrideKeys);
     mapBuild(service, options.repos);
     mapVolumes(service, options.repos);
     mapWatch(service, options.repos);

@@ -74,6 +74,7 @@ Runnable examples: [`examples/single-repo`](examples/single-repo) (one repo, API
 | `slots context [n]`                                                      | Show folders, service addresses, logs command and repo commands for a slot |
 | `slots push <n>`                                                         | `git push -u origin <branch>` in every repo of the slot                    |
 | `slots watch <n>`                                                        | Run `docker compose watch` for the slot                                    |
+| `slots focus <n>` / `slots focus --off`                                  | Bind the slot's original ports on the host (fixed-port logins)             |
 | `slots doctor`                                                           | Check that the prerequisites are installed                                 |
 
 All commands except `doctor` take `--config <file>` (default `./slots.yaml`; for `init` it is the file to write).
@@ -84,7 +85,14 @@ Full `slots.yaml` with every key:
 
 ```yaml
 name: shop # Compose project prefix (lowercase)
-compose: ./docker-compose.yml
+compose: ./docker-compose.yml # one file, or a list merged in order like -f;
+# omit it and the first compose.yaml/.yml or docker-compose.yml/.yaml is used
+# plus the first *.override.yml/.yaml found, like `docker compose` without -f
+profiles: [] # Compose profiles, passed as --profile to every compose call
+envFile: [] # one file or a list, passed as --env-file to every compose call
+waitTimeout: 120s # how long `up`/`start` wait for healthy services (units s/m/h)
+rewriteComposePorts: false # also rewrite host-facing ports in service environment
+# (not wildcard listen addresses like 0.0.0.0, and never env.set/services.<name>.env values)
 maxSlots: 3
 portStep: 100 # slot N publishes port + N * portStep (3800 -> 4000 in slot 2)
 slotsDir: ~/.slots # clones and generated files; keep it outside synced folders
@@ -107,6 +115,8 @@ services:
   worker:
     wait: false # do not wait for this service's healthcheck
     memory: 4g # override the slot-wide cap
+    env: # environment values set on the service; {slot}/{port:N}/{dir:repo} work
+      APP_URL: "http://localhost:{port:3000}"
 volumes:
   copy: [] # named volumes to seed from the main stack, or true for all
   from: # project to copy volumes from; default: the compose project name

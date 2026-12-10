@@ -826,6 +826,179 @@ describe("host file operations do not follow links planted in a slot", () => {
   });
 });
 
+const slotsWith = (file: string, ...args: string[]) =>
+  run("node", [cli, ...args, "--config", file]);
+
+const containersOf = (project: string): string[] =>
+  execFileSync(
+    "docker",
+    ["ps", "--filter", `label=com.docker.compose.project=${project}`, "--format", "{{.Names}}"],
+    { encoding: "utf8" },
+  )
+    .split("\n")
+    .filter(Boolean)
+    .sort();
+
+const containerIdsOf = (project: string): string[] =>
+  execFileSync("docker", ["ps", "-q", "--filter", `label=com.docker.compose.project=${project}`], {
+    encoding: "utf8",
+  })
+    .split("\n")
+    .filter(Boolean)
+    .sort();
+
+describe("multi-file compose with profiles and port rewriting", () => {
+  const multi = () => path.join(tmp, "multi");
+  const multiName = `${id}-multi`;
+  const multiConfig = () => path.join(multi(), "slots.yaml");
+  const multiProject = (slot: number) => `${multiName}-slot${slot}`;
+  // a port distinct from the demo slots so all of them can coexist
+  const base = () => ports.web + 500;
+
+  beforeAll(() => {
+    mkdirSync(multi(), { recursive: true });
+    const site = path.join(main, "web", "site").replaceAll("\\", "/");
+    writeFileSync(
+      path.join(multi(), "compose.yaml"),
+      `name: ${multiName}
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "${base()}:80"
+    volumes:
+      - ${site}:/usr/share/nginx/html:ro
+    environment:
+      APP_URL: "http://localhost:${base()}"
+`,
+    );
+    writeFileSync(
+      path.join(multi(), "compose.override.yaml"),
+      `services:
+  web:
+    environment:
+      FROM_OVERRIDE: "yes"
+  tools:
+    image: nginx:alpine
+    profiles: ["tools"]
+`,
+    );
+    writeFileSync(
+      multiConfig(),
+      `name: ${multiName}
+slotsDir: ${slotsDir.replaceAll("\\", "/")}
+profiles: [tools]
+rewriteComposePorts: true
+repos:
+  - name: web
+    path: ../main/web
+    branchFrom: main
+services:
+  web:
+    env: { FROM_SLOTS: "slot {slot} on {port:${base()}}" }
+`,
+    );
+  });
+
+  afterAll(async () => {
+    for (const slot of [1, 2]) {
+      await slotsWith(multiConfig(), "down", String(slot), "--force");
+      await run("docker", [
+        "compose",
+        "-p",
+        multiProject(slot),
+        "down",
+        "--volumes",
+        "--remove-orphans",
+      ]);
+    }
+  });
+
+  it("merges compose.yaml + compose.override.yaml, enables profiles, rewrites env ports", async () => {
+    const result = await slotsWith(multiConfig(), "up", "1", "--branch", "multi-work");
+    expect(result.code, describeResult(result)).toBe(0);
+
+    // web from the base file + tools from the override, started because of --profile
+    expect(containersOf(multiProject(1))).toHaveLength(2);
+    // the override file's environment made it into the merged model
+    const env = await ok(
+      run("docker", ["exec", `${multiProject(1)}-web-1`, "printenv", "FROM_OVERRIDE"]),
+    );
+    expect(env.trim()).toBe("yes");
+    // rewriteComposePorts shifted the declared APP_URL to the slot port
+    const appUrl = await ok(
+      run("docker", ["exec", `${multiProject(1)}-web-1`, "printenv", "APP_URL"]),
+    );
+    expect(appUrl.trim()).toBe(`http://localhost:${base() + 100}`);
+    // services.web.env rendered its templates for slot 1
+    const fromSlots = await ok(
+      run("docker", ["exec", `${multiProject(1)}-web-1`, "printenv", "FROM_SLOTS"]),
+    );
+    expect(fromSlots.trim()).toBe(`slot 1 on ${base() + 100}`);
+    expect(result.stdout).toContain(`rewrote environment APP_URL port ${base()}`);
+    expect(await fetchText(base() + 100)).toContain("main");
+  });
+
+  it("warns about an unshifted environment port when rewriting is off", async () => {
+    const plain = path.join(multi(), "slots-plain.yaml");
+    writeFileSync(
+      plain,
+      readFileSync(multiConfig(), "utf8").replace("rewriteComposePorts: true\n", ""),
+    );
+    const result = await slotsWith(plain, "up", "2", "--branch", "multi-work");
+    expect(result.code, describeResult(result)).toBe(0);
+    expect(result.stderr).toContain(
+      `service 'web': environment APP_URL contains port ${base()}, which slot 2 publishes as ${base() + 200}`,
+    );
+    expect(result.stderr).not.toContain("localhost:");
+    await slotsWith(plain, "down", "2", "--force");
+  });
+});
+
+describe("slots focus", () => {
+  const index = (slot: number) =>
+    path.join(slotsDir, id, String(slot), "web", "site", "index.html");
+
+  it("forwards the canonical port to the focused slot without restarting containers", async () => {
+    await ok(slots("up", "1", "--branch", "focus-one"));
+    await ok(slots("up", "2", "--branch", "focus-two"));
+    writeFileSync(index(1), "<h1>slot one</h1>\n");
+    writeFileSync(index(2), "<h1>slot two</h1>\n");
+
+    try {
+      const first = await slots("focus", "1");
+      expect(first.code, describeResult(first)).toBe(0);
+      expect(first.stdout).toContain(`web: http://localhost:${ports.web} -> ${ports.web + 100}`);
+      expect(await fetchText(ports.web)).toContain("slot one");
+
+      const before = containerIdsOf(projectOf(2));
+      const switchStart = Date.now();
+      const second = await slots("focus", "2");
+      const switchMs = Date.now() - switchStart;
+      expect(second.code, describeResult(second)).toBe(0);
+      expect(await fetchText(ports.web)).toContain("slot two");
+      // the switch only moves the forwarder: slot 2's containers never restarted
+      expect(containerIdsOf(projectOf(2))).toEqual(before);
+      console.log(`focus switch took ${switchMs}ms`);
+
+      const list = await slots("ls");
+      expect(list.stdout).toMatch(/slot 2 {2}running\(2\) {2}\(focused\)/);
+      expect(list.stdout).not.toMatch(/slot 1 {2}.*\(focused\)/);
+    } finally {
+      await slots("focus", "--off");
+    }
+
+    // undo the marker edit so `down` takes its normal path, not the refusal for
+    // uncommitted work (which correctly keeps the focus — the slot stays)
+    git(path.join(slotsDir, id, "2", "web"), "checkout", "--", "site/index.html");
+    await ok(slots("down", "2"));
+    // down released the focus: nothing answers on the canonical port anymore
+    await expect(fetch(`http://127.0.0.1:${ports.web}/`)).rejects.toThrow();
+    git(path.join(slotsDir, id, "1", "web"), "checkout", "--", "site/index.html");
+    await ok(slots("down", "1"));
+  });
+});
+
 describe("slots init on a fresh single-repo project", () => {
   const initName = `${id}-sr`;
   const initDir = () => path.join(tmp, "single-repo");

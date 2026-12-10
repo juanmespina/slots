@@ -776,3 +776,146 @@ describe("buildReadAllowances", () => {
     expect(buildReadAllowances(model)).toEqual(["/srv/app/docker"]);
   });
 });
+
+describe("service environment and shifted ports", () => {
+  const envModel = (environment: unknown): ComposeModel => ({
+    services: {
+      web: {
+        image: "nginx",
+        ports: [{ mode: "ingress", target: 80, published: "3000", protocol: "tcp" }],
+        environment,
+      },
+      db: {
+        image: "postgres",
+        ports: [{ mode: "ingress", target: 5432, published: "5432", protocol: "tcp" }],
+      },
+    },
+  });
+
+  it("rewrites host-facing port references of published ports, in mapping form", () => {
+    const model = envModel({
+      APP_URL: "http://localhost:3000/app",
+      DB_DSN: "postgres://u@127.0.0.1:5432/db",
+      INTERNAL: "postgres://u@db:5432/db",
+      PLAIN: "3000",
+      SECRET: "s3cret",
+    });
+    const result = toSlotCompose(model, options({ repos: [], rewriteEnvPorts: true }));
+    expect(service(result, "web").environment).toEqual({
+      APP_URL: "http://localhost:3200/app",
+      DB_DSN: "postgres://u@127.0.0.1:5632/db",
+      // a container-internal hostname keeps its port: inside the slot db is still db:5432
+      INTERNAL: "postgres://u@db:5432/db",
+      PLAIN: "3000",
+      SECRET: "s3cret",
+    });
+  });
+
+  it("rewrites KEY=value list entries and leaves bare keys and wildcards alone", () => {
+    const model = envModel([
+      "APP_URL=http://localhost:3000",
+      "HOST_DOCKER=http://host.docker.internal:5432/x",
+      "V6=http://[::1]:3000",
+      // a wildcard is a listen address, not a URL: its port is the container's own and
+      // moving it would leave the app listening where nothing publishes
+      "WILDCARD=http://0.0.0.0:3000",
+      "PASSTHROUGH",
+      "LONGER=localhost:30001",
+    ]);
+    const result = toSlotCompose(model, options({ repos: [], rewriteEnvPorts: true }));
+    expect(service(result, "web").environment).toEqual([
+      "APP_URL=http://localhost:3200",
+      "HOST_DOCKER=http://host.docker.internal:5632/x",
+      "V6=http://[::1]:3200",
+      "WILDCARD=http://0.0.0.0:3000",
+      "PASSTHROUGH",
+      "LONGER=localhost:30001",
+    ]);
+  });
+
+  it("does not rewrite ports of services outside the publishing set", () => {
+    // a partial `up` started web but not db: web's reference to db's published port
+    // still reaches the main stack's database on 5432, so it keeps it
+    const model = envModel({ DB_DSN: "postgres://u@127.0.0.1:5432/db", ME: "localhost:3000" });
+    const result = toSlotCompose(
+      model,
+      options({ repos: [], rewriteEnvPorts: true, rewritePortServices: new Set(["web"]) }),
+    );
+    expect(service(result, "web").environment).toEqual({
+      DB_DSN: "postgres://u@127.0.0.1:5432/db",
+      ME: "localhost:3200",
+    });
+  });
+
+  it("escapes literal dollar signs in merged env values for the compose reload", () => {
+    const model = envModel({});
+    const result = toSlotCompose(
+      model,
+      options({
+        repos: [],
+        // like a bcrypt hash: a raw `$` would be re-interpolated as a variable when
+        // Compose loads the generated file, so it goes in escaped ($$)
+        serviceEnvironment: { web: { PASSWORD_HASH: "$2b$12$saltvalue" } },
+      }),
+    );
+    expect(service(result, "web").environment).toEqual({
+      PASSWORD_HASH: "$$2b$$12$$saltvalue",
+    });
+  });
+
+  it("records the slot and portStep the model was generated with", () => {
+    const model = envModel({});
+    const result = toSlotCompose(model, options({ repos: [], slot: 2, portStep: 50 }));
+    expect(result["x-slots"]).toEqual({ slot: 2, portStep: 50 });
+  });
+
+  it("keeps services.<name>.env values as written when rewriting", () => {
+    const model = envModel({ APP_URL: "http://localhost:3000", KEEP: "1" });
+    const result = toSlotCompose(
+      model,
+      options({
+        repos: [],
+        rewriteEnvPorts: true,
+        // an explicit value is authoritative: pinning the base port is the point of
+        // writing it (e.g. the URL a `slots focus` forwarder answers on)
+        serviceEnvironment: { web: { APP_URL: "http://localhost:3000" } },
+      }),
+    );
+    expect(service(result, "web").environment).toEqual({
+      APP_URL: "http://localhost:3000",
+      KEEP: "1",
+    });
+  });
+
+  it("leaves environment untouched without the rewriteComposePorts opt-in", () => {
+    const model = envModel({ APP_URL: "http://localhost:3000" });
+    const result = toSlotCompose(model, options({ repos: [] }));
+    expect(service(result, "web").environment).toEqual({ APP_URL: "http://localhost:3000" });
+  });
+
+  it("merges services.<name>.env values before rewriting, in the file's own form", () => {
+    const model = envModel({ APP_URL: "old", KEEP: "1" });
+    const result = toSlotCompose(
+      model,
+      options({
+        repos: [],
+        serviceEnvironment: { web: { APP_URL: "http://localhost:{port:3000}" } },
+      }),
+    );
+    // the values arrive already rendered; overrides are kept as written even when
+    // rewriting is on (the caller renders {port:3000} to the slot port already)
+    expect(service(result, "web").environment).toEqual({
+      APP_URL: "http://localhost:{port:3000}",
+      KEEP: "1",
+    });
+  });
+
+  it("merges services.<name>.env into a KEY=value list without duplicating keys", () => {
+    const model = envModel(["APP_URL=old", "KEEP=1"]);
+    const result = toSlotCompose(
+      model,
+      options({ repos: [], serviceEnvironment: { web: { APP_URL: "new", EXTRA: "x" } } }),
+    );
+    expect(service(result, "web").environment).toEqual(["KEEP=1", "APP_URL=new", "EXTRA=x"]);
+  });
+});

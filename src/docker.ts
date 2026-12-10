@@ -6,8 +6,37 @@ import { SlotsError } from "./errors.ts";
 import { capture } from "./process.ts";
 
 export const BAKE_ENTITLEMENTS_OFF = { ...process.env, BUILDX_BAKE_ENTITLEMENTS_FS: "0" };
-export function compose(project: string, composeFile: string, args: string[]): [string, string[]] {
-  return ["docker", ["compose", "-p", project, "-f", composeFile, ...args]];
+
+// profiles and envFiles are top-level Compose flags: they go before the subcommand
+export interface ComposeFlags {
+  profiles?: readonly string[];
+  envFiles?: readonly string[];
+}
+
+function flagArgs(flags: ComposeFlags): string[] {
+  return [
+    ...(flags.profiles ?? []).flatMap((profile) => ["--profile", profile]),
+    ...(flags.envFiles ?? []).flatMap((file) => ["--env-file", file]),
+  ];
+}
+
+export function compose(
+  project: string,
+  composeFiles: string[],
+  args: string[],
+  flags: ComposeFlags = {},
+): [string, string[]] {
+  return [
+    "docker",
+    [
+      "compose",
+      "-p",
+      project,
+      ...composeFiles.flatMap((file) => ["-f", file]),
+      ...flagArgs(flags),
+      ...args,
+    ],
+  ];
 }
 
 export async function composeModel(composeFile: string): Promise<ComposeModel> {
@@ -19,8 +48,20 @@ export async function composeModel(composeFile: string): Promise<ComposeModel> {
   return JSON.parse(out) as ComposeModel;
 }
 
-export function mainComposeModel(config: Config): Promise<ComposeModel> {
-  return composeModel(config.composeFile);
+export async function mainComposeModel(config: Config): Promise<ComposeModel> {
+  const out = await capture(
+    "docker",
+    [
+      "compose",
+      ...config.composeFiles.flatMap((file) => ["-f", file]),
+      ...flagArgs(config),
+      "config",
+      "--format",
+      "json",
+    ],
+    { cwd: path.dirname(config.composeFiles[0] as string) },
+  );
+  return JSON.parse(out) as ComposeModel;
 }
 
 /**
@@ -35,6 +76,31 @@ export async function composeModelUnresolved(composeFile: string): Promise<Compo
     { cwd: path.dirname(composeFile) },
   );
   return JSON.parse(out) as ComposeModel;
+}
+
+// `config --services` honors profiles, so the full declared list needs every declared
+// profile enabled. Used only to explain an unknown services.<name> key — the resolved
+// model (enabled profiles only) still drives everything else.
+export async function declaredComposeServices(config: Config): Promise<Set<string>> {
+  const base = [
+    "compose",
+    ...config.composeFiles.flatMap((file) => ["-f", file]),
+    ...flagArgs(config),
+  ];
+  const cwd = { cwd: path.dirname(config.composeFiles[0] as string) };
+  const profiles = (await capture("docker", [...base, "config", "--profiles"], cwd))
+    .split("\n")
+    .filter(Boolean);
+  const services = (
+    await capture(
+      "docker",
+      [...base, ...profiles.flatMap((profile) => ["--profile", profile]), "config", "--services"],
+      cwd,
+    )
+  )
+    .split("\n")
+    .filter(Boolean);
+  return new Set(services);
 }
 // null when `up` never wrote the compose file
 export function readSlotModel(composeFile: string, slot: number): ComposeModel | null {

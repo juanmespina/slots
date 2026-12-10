@@ -13,6 +13,7 @@ import {
   SlotsError,
 } from "./commands.ts";
 import { loadConfig } from "./config.ts";
+import { focus, focusOff } from "./focus.ts";
 import { init } from "./init.ts";
 import { doctor } from "./preflight.ts";
 
@@ -27,6 +28,7 @@ const COMMAND_OPTIONS: Record<string, string[]> = {
   ls: ["config", "help"],
   push: ["config", "help"],
   context: ["config", "help"],
+  focus: ["config", "off", "help"],
   doctor: ["help"],
 };
 
@@ -53,6 +55,9 @@ Commands:
   context [slot]              print how to run and test a slot; without a slot,
                               the slot that contains the current folder
   watch <slot>                run 'docker compose watch' for the slot
+  focus <slot>                bind the slot's original published ports on the host
+                              (localhost:3000 -> the slot's 3100), so fixed-port
+                              logins work; 'focus --off' releases them
   doctor                      check that slots' prerequisites are installed
 
 Options:
@@ -66,6 +71,7 @@ Options:
   --worktree <repo>=<path>
                         use an existing worktree for <repo> (up, repeatable)
   --force               overwrite the file (init); skip the safety checks (down)
+  --off                 release the focused slot's original ports (focus)
   -h, --help            show this help
 `;
 
@@ -78,6 +84,7 @@ async function main(): Promise<void> {
       branch: { type: "string" },
       worktree: { type: "string", multiple: true },
       force: { type: "boolean", default: false },
+      off: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
   });
@@ -112,6 +119,7 @@ async function main(): Promise<void> {
     "ls",
     "push",
     "context",
+    "focus",
   ]);
   if (!commands.has(command)) {
     throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`);
@@ -120,8 +128,8 @@ async function main(): Promise<void> {
   if (["ls", "doctor", "init"].includes(command) && slotArg !== undefined) {
     throw new SlotsError(`unexpected argument '${slotArg}'`);
   }
-  for (const key of ["config", "compose", "branch", "worktree", "force"] as const) {
-    const used = key === "force" ? values.force : values[key] !== undefined;
+  for (const key of ["config", "compose", "branch", "worktree", "force", "off"] as const) {
+    const used = key === "force" || key === "off" ? values[key] : values[key] !== undefined;
     if (used && !(COMMAND_OPTIONS[command] ?? []).includes(key)) {
       throw new SlotsError(`'${command}' does not take --${key}`);
     }
@@ -166,6 +174,15 @@ async function main(): Promise<void> {
       return ls(context);
     case "push":
       return push(context, slot());
+    case "focus": {
+      if (slotArg !== undefined && values.off) {
+        throw new SlotsError("'focus' takes a slot number or --off, not both");
+      }
+      if (slotArg === undefined && !values.off) {
+        throw new SlotsError("'focus' needs a slot number or --off");
+      }
+      return values.off ? focusOff(context) : focus(context, slotNumber(slotArg as string));
+    }
     default:
       throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`);
   }
