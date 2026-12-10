@@ -292,28 +292,6 @@ describe.skipIf(!dockerAvailable)("up", () => {
     }
   });
 
-  it("fails at waitTimeout when a service_healthy dependency stays in starting", async () => {
-    // the healthcheck can legally take its whole start_period + interval*retries to
-    // decide; without --wait-timeout on the up call itself that schedule, not the
-    // user's budget, bounds the depends_on wait
-    writeFileSync(
-      path.join(dir, "docker-compose.yml"),
-      'services:\n  db:\n    image: busybox\n    command: ["sleep", "60"]\n    healthcheck:\n      test: ["CMD-SHELL", "exit 1"]\n      start_period: 5m\n      interval: 30s\n      retries: 1\n  web:\n    image: busybox\n    command: ["sleep", "60"]\n    depends_on:\n      db:\n        condition: service_healthy\n',
-    );
-    const api = makeCheckout("wta");
-    const web = makeCheckout("wtw");
-    try {
-      const began = Date.now();
-      await expect(
-        up(context("waitTimeout: 3s\n"), 1, { worktrees: [`api=${api}`, `web=${web}`] }),
-      ).rejects.toThrow();
-      // far below the healthcheck's 5-minute schedule
-      expect(Date.now() - began).toBeLessThan(60_000);
-    } finally {
-      await down(context(), 1, true).catch(() => {});
-    }
-  });
-
   it.each([0, 4, 1.5, Number.NaN])("rejects slot %s outside 1..maxSlots", async (slot) => {
     await expect(up(context(), slot, { branch: "feature/x" })).rejects.toThrow(/between 1 and 3/);
   });

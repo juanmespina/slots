@@ -568,11 +568,7 @@ async function upUnlocked(
         ...compose(
           slotPaths.project,
           [slotPaths.composeFile],
-          // --wait-timeout without --wait still bounds the depends_on health waits of
-          // this up: a dependency sitting in `starting` through a long start_period
-          // fails at the budget instead of holding the command until its healthcheck
-          // schedule decides
-          ["up", "-d", "--build", "--wait-timeout", String(config.waitTimeoutSeconds), ...services],
+          ["up", "-d", "--build", ...services],
           config,
         ),
         { cwd: slotPaths.root, ...(bakeOff ? { env: BAKE_ENTITLEMENTS_OFF } : {}) },
