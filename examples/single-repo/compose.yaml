@@ -1,0 +1,34 @@
+name: single-repo
+services:
+  api:
+    image: node:24-alpine
+    command: node /app/server.js
+    volumes:
+      - ./app:/app:ro
+      # the app reads .env itself, so each slot's clone can shift its ports
+      - ./.env:/run/app.env:ro
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@db:5432/app
+    ports:
+      - "3000:3000"
+    depends_on:
+      - db
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000 || exit 1"]
+      interval: 1s
+      start_period: 10s
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: app
+    ports:
+      - "5432:5432"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d app"]
+      interval: 1s
+      start_period: 20s
+volumes:
+  db_data:

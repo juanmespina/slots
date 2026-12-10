@@ -159,3 +159,11 @@ slots never writes into a worktree. `env.copy` and `env.set` file writes are ski
 ## Slot-wide memory cap
 
 `memory: 2g` at the top of `slots.yaml` caps every container of a slot; `services.<name>.memory` overrides it per service. The value lands in the generated compose as `deploy.resources.limits.memory`, which `docker compose up` enforces on plain `up` without swarm mode, and it merges into an existing `deploy` block so `limits.cpus` and reservations are kept. The cap sits in slots.yaml, not the project's compose file, because a limit that fits a laptop slot should not ship in the shared file: the source compose stays untouched and each slot config chooses its own number.
+
+## 2026-12-09: `slots init` generates slots.yaml; the npm package is scoped
+
+`slots init` inspects the resolved model (`docker compose config --format json`), discovers the Git checkouts behind build contexts and bind mounts, and writes a commented `slots.yaml`. The compose file itself is never edited — same rule as `up`: the user's files stay untouched. `branchFrom` is detected from Git (`origin/HEAD`, then a local `main`/`master`/`develop`, then the checked-out branch), not assumed to be `develop`. Values that reference a published host port become `{port:N}` templates in `env.set`; values that may hold credentials (a `user:pass@` shape) are only suggested in comments, never written into the file. Untracked env files become `env.copy`; tracked ones ship inside the clone and are skipped. `portStep` is raised (100 -> 1000 -> 10000) when the smaller steps would collide, so the generated file passes `loadConfig` and `slots up 1` works without edits.
+
+The discovery code is split so the logic is testable without Docker: `init()` resolves the model and delegates to `initRun`/`planInit`, which take the model as an argument and are unit-tested against real temporary Git repos.
+
+The package is published as `@juanmespina/slots` because `slots` is taken on npm; `pnpm pack` therefore produces `juanmespina-slots-<version>.tgz` and the release workflow renames it to `slots-<version>.tgz` before attaching it, so the tarball keeps the name the Homebrew and Scoop manifests and `SHA256SUMS` expect.

@@ -10,11 +10,29 @@ export function compose(project: string, composeFile: string, args: string[]): [
   return ["docker", ["compose", "-p", project, "-f", composeFile, ...args]];
 }
 
-export async function mainComposeModel(config: Config): Promise<ComposeModel> {
+export async function composeModel(composeFile: string): Promise<ComposeModel> {
   const out = await capture(
     "docker",
-    ["compose", "-f", config.composeFile, "config", "--format", "json"],
-    { cwd: path.dirname(config.composeFile) },
+    ["compose", "-f", composeFile, "config", "--format", "json"],
+    { cwd: path.dirname(composeFile) },
+  );
+  return JSON.parse(out) as ComposeModel;
+}
+
+export function mainComposeModel(config: Config): Promise<ComposeModel> {
+  return composeModel(config.composeFile);
+}
+
+/**
+ * The model without environment resolution: variables stay as `${VAR}` but `env_file`
+ * entries survive (the resolved model inlines them into `environment` and drops them).
+ * Used by `init` to discover env file paths.
+ */
+export async function composeModelUnresolved(composeFile: string): Promise<ComposeModel> {
+  const out = await capture(
+    "docker",
+    ["compose", "-f", composeFile, "config", "--no-env-resolution", "--format", "json"],
+    { cwd: path.dirname(composeFile) },
   );
   return JSON.parse(out) as ComposeModel;
 }

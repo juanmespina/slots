@@ -26,35 +26,21 @@ Tested on Windows 11 with Docker Desktop and on Ubuntu (CI). macOS is not tested
 
 ## Install
 
-There is no npm package yet. Build from source:
-
 ```sh
-pnpm install
-pnpm build
-npm install -g .
+npm install -g @juanmespina/slots
 ```
+
+Homebrew and Scoop manifests are attached to each GitHub Release — see [packaging/README.md](packaging/README.md). To build from source instead: `pnpm install && pnpm build && npm install -g .`.
 
 ## Quick start
 
-1. Put a `slots.yaml` next to your compose file:
+1. From the folder that holds your compose file, write a `slots.yaml`:
 
-   ```yaml
-   name: shop
-   compose: ./docker-compose.yml
-   maxSlots: 3
-   portStep: 100 # slot N publishes port + N * 100
-   repos:
-     - name: api
-       path: ./shop-api
-       branchFrom: develop
-       env:
-         copy: [.env]
-         set:
-           CORS_ORIGIN: "http://localhost:{port:3000}"
-     - name: web
-       path: ./shop-web
-       branchFrom: develop
+   ```sh
+   slots init
    ```
+
+   `init` finds the compose file (`compose.yaml` or `docker-compose.yml`), the Git checkouts behind the build contexts and bind mounts, and the default branch of each, then writes a `slots.yaml` you can review. Values that look like secrets are left for you to fill in.
 
 2. Start a slot:
 
@@ -73,12 +59,13 @@ npm install -g .
 
    `down` refuses when a clone has uncommitted changes or unpushed commits. Use `--force` to skip that check.
 
-A runnable example is in [`examples/demo`](examples/demo).
+Runnable examples: [`examples/single-repo`](examples/single-repo) (one repo, API + Postgres) and [`examples/demo`](examples/demo) (two repos).
 
 ## Commands
 
 | Command                                                                  | What it does                                                               |
 | ------------------------------------------------------------------------ | -------------------------------------------------------------------------- |
+| `slots init [--compose <file>] [--force]`                                | Inspect the compose setup and write a starting `slots.yaml`                |
 | `slots up <n> [--branch <b>] [--worktree <repo>=<path>]... [service...]` | Create or update slot `n`, then start it                                   |
 | `slots stop <n>`                                                         | Stop the containers; keep data and clones                                  |
 | `slots start <n>`                                                        | Start the stopped containers again                                         |
@@ -89,7 +76,7 @@ A runnable example is in [`examples/demo`](examples/demo).
 | `slots watch <n>`                                                        | Run `docker compose watch` for the slot                                    |
 | `slots doctor`                                                           | Check that the prerequisites are installed                                 |
 
-All commands except `doctor` take `--config <file>` (default `./slots.yaml`).
+All commands except `doctor` take `--config <file>` (default `./slots.yaml`; for `init` it is the file to write).
 
 ## Configuration
 

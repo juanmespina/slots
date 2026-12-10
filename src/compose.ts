@@ -108,7 +108,7 @@ function mapEnvFile(value: unknown, repos: SlotRepo[]): unknown {
 }
 
 // a URL or git reference is not a host path: nothing to rewrite
-const isRemoteContext = (context: string) =>
+export const isRemoteContext = (context: string) =>
   /^[A-Za-z][A-Za-z0-9+.-]*:[/][/]/.test(context) || context.startsWith("git@");
 
 function mapBuild(service: Json, repos: SlotRepo[]): void {

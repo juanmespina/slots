@@ -13,10 +13,12 @@ import {
   SlotsError,
 } from "./commands.ts";
 import { loadConfig } from "./config.ts";
+import { init } from "./init.ts";
 import { doctor } from "./preflight.ts";
 
 // which options each command understands; anything else is rejected instead of ignored
 const COMMAND_OPTIONS: Record<string, string[]> = {
+  init: ["compose", "config", "force", "help"],
   up: ["config", "branch", "worktree", "help"],
   down: ["config", "force", "help"],
   stop: ["config", "help"],
@@ -31,6 +33,9 @@ const COMMAND_OPTIONS: Record<string, string[]> = {
 const USAGE = `Usage: slots <command> [slot] [options]
 
 Commands:
+  init [--compose <file>] [--config <file>] [--force]
+                              inspect the compose file in this folder and write a
+                              starting slots.yaml
   up <slot> [--branch <name>] [--worktree <repo>=<path>]... [service...]
                               create or update slot <slot>; repos named with
                               --worktree use that folder, the others are cloned
@@ -52,11 +57,15 @@ Commands:
 
 Options:
   --config <file>       slots.yaml to use (default: ./slots.yaml; for
-                        'context' without a slot: the one saved by 'up')
+                        'context' without a slot: the one saved by 'up';
+                        for 'init': the file to write)
+  --compose <file>      compose file to inspect (init; default: auto-detect
+                        compose.yaml, compose.yml, docker-compose.yaml,
+                        docker-compose.yml in the current folder)
   --branch <name>       branch to check out in every cloned repo (up)
   --worktree <repo>=<path>
                         use an existing worktree for <repo> (up, repeatable)
-  --force               skip the safety checks (down)
+  --force               overwrite the file (init); skip the safety checks (down)
   -h, --help            show this help
 `;
 
@@ -65,6 +74,7 @@ async function main(): Promise<void> {
     allowPositionals: true,
     options: {
       config: { type: "string" },
+      compose: { type: "string" },
       branch: { type: "string" },
       worktree: { type: "string", multiple: true },
       force: { type: "boolean", default: false },
@@ -84,7 +94,7 @@ async function main(): Promise<void> {
   if (command === "doctor") {
     if (slotArg !== undefined) throw new SlotsError(`unexpected argument '${slotArg}'`);
     if (
-      ["config", "branch", "worktree"].some((k) => values[k as never] !== undefined) ||
+      ["config", "compose", "branch", "worktree"].some((k) => values[k as never] !== undefined) ||
       values.force
     ) {
       throw new SlotsError("'doctor' takes no options");
@@ -92,19 +102,32 @@ async function main(): Promise<void> {
     if (!(await doctor())) process.exitCode = 1;
     return;
   }
-  const commands = new Set(["up", "down", "stop", "start", "watch", "ls", "push", "context"]);
+  const commands = new Set([
+    "init",
+    "up",
+    "down",
+    "stop",
+    "start",
+    "watch",
+    "ls",
+    "push",
+    "context",
+  ]);
   if (!commands.has(command)) {
     throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`);
   }
   // a slot argument to a slot-less command would be silently ignored otherwise
-  if (["ls", "doctor"].includes(command) && slotArg !== undefined) {
+  if (["ls", "doctor", "init"].includes(command) && slotArg !== undefined) {
     throw new SlotsError(`unexpected argument '${slotArg}'`);
   }
-  for (const key of ["config", "branch", "worktree", "force"] as const) {
+  for (const key of ["config", "compose", "branch", "worktree", "force"] as const) {
     const used = key === "force" ? values.force : values[key] !== undefined;
     if (used && !(COMMAND_OPTIONS[command] ?? []).includes(key)) {
       throw new SlotsError(`'${command}' does not take --${key}`);
     }
+  }
+  if (command === "init") {
+    return init({ compose: values.compose, config: values.config, force: values.force });
   }
   // commands call ensurePrerequisites() after their own argument validation, so a bad
   // argument never pays the Docker probes and a stopped engine reports its real cause
