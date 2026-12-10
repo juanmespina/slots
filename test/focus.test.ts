@@ -5,7 +5,7 @@ import { createServer as createHttpServer, type Server as HttpServer } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig, type Config } from "../src/config.ts";
 import {
   focus,
@@ -40,6 +40,8 @@ async function freePort(): Promise<number> {
 function writeSlotModel(slot: number, basePorts: Record<string, number>): void {
   mkdirSync(slotDir(slot), { recursive: true });
   const model: ComposeModel = {
+    // what toSlotCompose writes since the x-slots field was added
+    "x-slots": { slot, portStep: 100 },
     services: Object.fromEntries(
       Object.entries(basePorts).map(([name, base]) => [
         name,
@@ -143,16 +145,49 @@ describe("focus", () => {
     expect(record?.binds).toEqual([{ host: "127.0.0.1", port: base }]);
   });
 
-  it("recovers the base port with the portStep the model recorded, not today's config", async () => {
+  it("records ipv6Only on a '::' bind so the release probe matches the worker's", async () => {
     const base = await freePort();
-    // the model was written with portStep 100 (published = base + 100), and its x-slots
-    // field records that; slots.yaml now says portStep 50 — binding base + 50 would
-    // answer nobody
+    mkdirSync(slotDir(1), { recursive: true });
+    writeFileSync(
+      path.join(slotDir(1), "compose.json"),
+      JSON.stringify({
+        "x-slots": { slot: 1, portStep: 100 },
+        services: {
+          web: {
+            image: "app",
+            ports: [{ target: 80, published: String(base + 100), protocol: "tcp", host_ip: "::" }],
+          },
+        },
+      }),
+    );
+    await focus({ config }, 1);
+    const record = await readFocusRecord(focusFile());
+    // a dropped flag would make the wait probe dual-stack and misread an IPv4 holder
+    expect(record?.binds).toEqual([{ host: "::", port: base, ipv6Only: true }]);
+  });
+
+  it("warns when the model predates x-slots and falls back to slots.yaml's portStep", async () => {
+    const base = await freePort();
     writeSlotModel(1, { web: base });
     const modelPath = path.join(slotDir(1), "compose.json");
     const model = JSON.parse(readFileSync(modelPath, "utf8")) as Record<string, unknown>;
-    model["x-slots"] = { slot: 1, portStep: 100 };
+    delete model["x-slots"];
     writeFileSync(modelPath, JSON.stringify(model));
+    const stderr = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await focus({ config }, 1);
+      expect(stderr.mock.calls.flat().join(" ")).toContain("no recorded x-slots");
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it("recovers the base port with the portStep the model recorded, not today's config", async () => {
+    const base = await freePort();
+    // the model was written with portStep 100 (published = base + 100), and x-slots
+    // records that; slots.yaml now says portStep 50 — binding base + 50 would answer
+    // nobody
+    writeSlotModel(1, { web: base });
     const changed = path.join(dir, "slots-50.yaml");
     writeFileSync(changed, readFileSync(path.join(dir, "slots.yaml"), "utf8") + "portStep: 50\n");
     const changedConfig = loadConfig(changed);

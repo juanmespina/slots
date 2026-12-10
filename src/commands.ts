@@ -304,13 +304,14 @@ async function upUnlocked(
       // cannot tell gated from typo without the list: keep the old hard error
       () => new Set(Object.keys(model.services)),
     );
+    const typoed = unknownKeys.filter((name) => !declared.has(name));
+    if (typoed.length > 0) {
+      throw new SlotsError(
+        `slots.yaml services: unknown service(s): ${typoed.join(", ")}` +
+          ` (services: ${[...declared].join(", ") || Object.keys(model.services).join(", ")})`,
+      );
+    }
     for (const name of unknownKeys) {
-      if (!declared.has(name)) {
-        throw new SlotsError(
-          `slots.yaml services: unknown service(s): ${unknownKeys.join(", ")}` +
-            ` (services: ${[...declared].join(", ") || Object.keys(model.services).join(", ")})`,
-        );
-      }
       console.warn(
         `services.${name}: '${name}' is not in the enabled services ` +
           "(its profile is off; its settings apply once the profile is enabled)",
@@ -491,6 +492,24 @@ async function upUnlocked(
           for (const port of valuePortReferences(value, ports)) {
             console.warn(
               `service '${name}': environment ${key} contains port ${port}, which slot ${slot} publishes as ${port + slot * config.portStep}; overrides are kept as written — use {port:${port}} in the value to follow the slot`,
+            );
+          }
+        }
+      }
+      // a running service this up does not start keeps its live environment even
+      // though the generated file now points it at the slot's services (compose
+      // does not recreate it) — say so, or file and container silently disagree
+      if (starting !== null) {
+        for (const [name, service] of Object.entries(model.services)) {
+          if (starting.has(name) || !publishing?.has(name)) continue;
+          const overrides = serviceEnvOverrides(name, service, slotRepos, serviceEnv);
+          if (
+            environmentPortRefs(service.environment, ports, new Set(overrides.keys()), true)
+              .length > 0
+          ) {
+            console.warn(
+              `service '${name}' is already running with its previous environment; ` +
+                `the rewritten values reach it on its next 'slots up ${slot} ${name}'`,
             );
           }
         }

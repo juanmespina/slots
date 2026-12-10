@@ -27,7 +27,7 @@ interface FocusRecord {
   started: string | null;
   slot: number;
   /** Required binds of the worker, so stopping can wait for the ports to free. */
-  binds?: { host: string; port: number }[];
+  binds?: { host: string; port: number; ipv6Only?: boolean }[];
 }
 
 interface Forward {
@@ -58,13 +58,19 @@ export async function readFocusRecord(file: string): Promise<FocusRecord | null>
     const binds = Array.isArray(data.binds)
       ? data.binds
           .filter(
-            (bind): bind is { host: string; port: number } =>
+            (bind): bind is { host: string; port: number; ipv6Only?: boolean } =>
               typeof bind === "object" &&
               bind !== null &&
               typeof bind.host === "string" &&
               typeof bind.port === "number",
           )
-          .map(({ host, port }) => ({ host, port }))
+          // ipv6Only rides along: the release wait has to probe the same bind the
+          // worker made, and a dual-stack probe misreads an IPv6-only port as held
+          .map(({ host, port, ipv6Only }) => ({
+            host,
+            port,
+            ...(ipv6Only === true ? { ipv6Only } : {}),
+          }))
       : undefined;
     return {
       pid: data.pid,
@@ -129,12 +135,14 @@ function specForwards(forwards: Forward[]): {
   }));
 }
 
-// null when the port can be bound right now, the OS error otherwise
-async function bindError(host: string, port: number): Promise<string | null> {
+// null when the port can be bound right now, the OS error otherwise. The probe
+// must match the worker's bind: a `::` forward binds IPv6-only, so a dual-stack
+// probe would report "in use" for an IPv4 holder the worker does not conflict with
+async function bindError(host: string, port: number, ipv6Only = false): Promise<string | null> {
   const server = createServer();
   const error = await new Promise<Error | null>((resolve) => {
     server.once("error", resolve);
-    server.listen(port, host, () => resolve(null));
+    server.listen({ port, host, ipv6Only }, () => resolve(null));
   });
   await new Promise<void>((resolve) => server.close(() => resolve()));
   return error === null ? null : ((error as NodeJS.ErrnoException).code ?? String(error));
@@ -150,10 +158,14 @@ async function waitForExit(pid: number): Promise<boolean> {
 
 // A dead process can keep its socket bound for a moment (Windows frees it lazily), so
 // callers that just killed the worker poll until the recorded binds are actually usable.
-async function waitForFreePorts(binds: { host: string; port: number }[]): Promise<void> {
+async function waitForFreePorts(
+  binds: { host: string; port: number; ipv6Only?: boolean }[],
+): Promise<void> {
   for (const deadline = Date.now() + DEAD_TIMEOUT_MS; Date.now() < deadline;) {
     const held = await Promise.all(
-      binds.map(async ({ host, port }) => (await bindError(host, port)) !== null),
+      binds.map(
+        async ({ host, port, ipv6Only }) => (await bindError(host, port, ipv6Only)) !== null,
+      ),
     );
     if (!held.some(Boolean)) return;
     await sleep(40);
@@ -223,7 +235,7 @@ async function spawnWorker(config: Config, forwards: Forward[]): Promise<number>
     held.length = 0;
     for (const forward of wanted) {
       for (const bind of forward.binds) {
-        const error = await bindError(bind.host, bind.port);
+        const error = await bindError(bind.host, bind.port, bind.ipv6Only);
         if (error !== null && !bind.optional) held.push(`${bind.host}:${bind.port} (${error})`);
       }
     }
@@ -273,6 +285,14 @@ async function focusUnlocked({ config }: CommandContext, slot: number): Promise<
     states.size > 0
       ? new Set([...states].filter(([, s]) => s === "running").map(([n]) => n))
       : undefined;
+  // a slot brought up before x-slots was recorded has no build-time portStep to
+  // read back; say so instead of silently trusting today's slots.yaml
+  if (typeof asObject(model["x-slots"])?.portStep !== "number") {
+    console.warn(
+      `slot ${slot}'s compose file has no recorded x-slots; ` +
+        `using the current portStep (${config.portStep}) — focus targets are wrong if it changed since the up`,
+    );
+  }
   const forwards = focusForwards(model, slot, recordedStep(model, config.portStep), running);
   if (forwards.length === 0) {
     throw new SlotsError(`slot ${slot} has no running service with a published port to focus`);

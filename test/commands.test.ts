@@ -247,6 +247,45 @@ describe.skipIf(!dockerAvailable)("up", () => {
       expect(stderr.mock.calls.flat().join(" ")).toContain(
         "services.tools: 'tools' is not in the enabled services",
       );
+      // a real typo next to a gated name fails listing only the typo
+      const error = await up(
+        context('services:\n  tools: { env: { A: "1" } }\n  nope: { env: { B: "1" } }\n'),
+        1,
+        { worktrees: [`api=${api}`, `web=${web}`] },
+      ).catch((e: unknown) => e);
+      expect(String(error)).toContain("unknown service(s): nope (services:");
+    } finally {
+      stderr.mockRestore();
+      await down(context(), 1, true).catch(() => {});
+    }
+  });
+
+  it("warns when a running service's rewritten environment applies only on its next up", async () => {
+    const base = await freePort();
+    const dbPort = await freePort();
+    writeFileSync(
+      path.join(dir, "docker-compose.yml"),
+      `services:\n  web:\n    image: busybox\n    command: ["sleep", "60"]\n    ports:\n      - "${base}:80"\n    environment:\n      DSN: "postgres://u@127.0.0.1:${dbPort}/x"\n  db:\n    image: busybox\n    command: ["sleep", "60"]\n    ports:\n      - "${dbPort}:5432"\n`,
+    );
+    const api = makeCheckout("wta");
+    const web = makeCheckout("wtw");
+    const stderr = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // web alone: its DSN keeps the main-stack port (db is not publishing yet)
+      await up(context("rewriteComposePorts: true\n"), 1, {
+        worktrees: [`api=${api}`, `web=${web}`],
+        services: ["web"],
+      });
+      stderr.mockClear();
+      // db joins: the generated file repoints web's DSN at the slot's db, but the
+      // live web container keeps its old environment — the warning has to say so
+      await up(context("rewriteComposePorts: true\n"), 1, {
+        worktrees: [`api=${api}`, `web=${web}`],
+        services: ["db"],
+      });
+      expect(stderr.mock.calls.flat().join(" ")).toContain(
+        "service 'web' is already running with its previous environment",
+      );
     } finally {
       stderr.mockRestore();
       await down(context(), 1, true).catch(() => {});
