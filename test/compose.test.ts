@@ -833,6 +833,42 @@ describe("service environment and shifted ports", () => {
     ]);
   });
 
+  it("does not rewrite ports of services outside the publishing set", () => {
+    // a partial `up` started web but not db: web's reference to db's published port
+    // still reaches the main stack's database on 5432, so it keeps it
+    const model = envModel({ DB_DSN: "postgres://u@127.0.0.1:5432/db", ME: "localhost:3000" });
+    const result = toSlotCompose(
+      model,
+      options({ repos: [], rewriteEnvPorts: true, rewritePortServices: new Set(["web"]) }),
+    );
+    expect(service(result, "web").environment).toEqual({
+      DB_DSN: "postgres://u@127.0.0.1:5432/db",
+      ME: "localhost:3200",
+    });
+  });
+
+  it("escapes literal dollar signs in merged env values for the compose reload", () => {
+    const model = envModel({});
+    const result = toSlotCompose(
+      model,
+      options({
+        repos: [],
+        // like a bcrypt hash: a raw `$` would be re-interpolated as a variable when
+        // Compose loads the generated file, so it goes in escaped ($$)
+        serviceEnvironment: { web: { PASSWORD_HASH: "$2b$12$saltvalue" } },
+      }),
+    );
+    expect(service(result, "web").environment).toEqual({
+      PASSWORD_HASH: "$$2b$$12$$saltvalue",
+    });
+  });
+
+  it("records the slot and portStep the model was generated with", () => {
+    const model = envModel({});
+    const result = toSlotCompose(model, options({ repos: [], slot: 2, portStep: 50 }));
+    expect(result["x-slots"]).toEqual({ slot: 2, portStep: 50 });
+  });
+
   it("keeps services.<name>.env values as written when rewriting", () => {
     const model = envModel({ APP_URL: "http://localhost:3000", KEEP: "1" });
     const result = toSlotCompose(

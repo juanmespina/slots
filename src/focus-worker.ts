@@ -17,6 +17,8 @@ interface Bind {
   port: number;
   /** A bind that may fail without failing the whole forwarder (the ::1 fallback). */
   optional?: boolean;
+  /** Keep a `::` publish IPv6-only like Docker's; Node would otherwise go dual-stack. */
+  ipv6Only?: boolean;
 }
 
 interface Spec {
@@ -53,7 +55,10 @@ async function bindAll(spec: Spec): Promise<Server[]> {
       for (let attempt = 1; ; attempt++) {
         error = await new Promise((resolve) => {
           server.once("error", resolve);
-          server.listen(bind.port, bind.host, () => resolve(null));
+          server.listen(
+            { host: bind.host, port: bind.port, ipv6Only: bind.ipv6Only === true },
+            () => resolve(null),
+          );
         });
         if (error === null) break;
         if (attempt >= BIND_ATTEMPTS) break;

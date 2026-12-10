@@ -46,6 +46,12 @@ export interface SlotComposeOptions {
    * `rewriteComposePorts` opt-in; off by default because it edits declared values).
    */
   rewriteEnvPorts?: boolean;
+  /**
+   * The services whose published ports environment rewriting may move (default: all).
+   * A service that is not started this `up` keeps its env pointing at the unshifted
+   * port, where the main stack's container still listens.
+   */
+  rewritePortServices?: ReadonlySet<string> | undefined;
 }
 
 export class ComposeError extends Error {
@@ -232,19 +238,28 @@ export function serviceRepos(service: Json, repos: SlotRepo[]): SlotRepo[] {
   return [...used].filter((repo): repo is SlotRepo => repo !== undefined);
 }
 
-// environment may be a mapping or a list of KEY=value entries; keep the existing form
+// environment may be a mapping or a list of KEY=value entries; keep the existing form.
+// `$` becomes `$$`: the resolved model round-trips through `docker compose config`,
+// which escapes it the same way, but these values are merged after that call — a
+// literal `$` (a bcrypt `$2b$12$…` hash) would be re-interpolated as a variable
+// reference when Compose loads the generated file.
 function mergeEnvironment(service: Json, values: Record<string, string>): void {
-  if (Object.keys(values).length === 0) return;
+  const escaped = Object.fromEntries(
+    // "$$" in a replacement string is the escape for a literal "$" — a function
+    // replacer returns the doubled sign verbatim instead
+    Object.entries(values).map(([key, value]) => [key, value.replaceAll("$", () => "$$")]),
+  );
+  if (Object.keys(escaped).length === 0) return;
   if (Array.isArray(service.environment)) {
-    const keys = new Set(Object.keys(values));
+    const keys = new Set(Object.keys(escaped));
     service.environment = [
       ...(service.environment as unknown[]).filter(
         (entry) => !keys.has(String(entry).split("=")[0] ?? ""),
       ),
-      ...Object.entries(values).map(([key, value]) => `${key}=${value}`),
+      ...Object.entries(escaped).map(([key, value]) => `${key}=${value}`),
     ];
   } else {
-    service.environment = { ...asObject(service.environment), ...values };
+    service.environment = { ...asObject(service.environment), ...escaped };
   }
 }
 
@@ -432,7 +447,18 @@ export function toSlotCompose(model: ComposeModel, options: SlotComposeOptions):
   const result = structuredClone(model);
   result.name = options.projectName;
   const offset = options.slot * options.portStep;
-  const basePorts = new Set(publishedPorts(model).map((entry) => entry.port));
+  // a compose extension field (compose ignores `x-*`): lets `slots focus` recover the
+  // base ports even when slots.yaml's portStep changed since this model was generated
+  result["x-slots"] = { slot: options.slot, portStep: options.portStep };
+  const basePorts = new Set(
+    publishedPorts(model)
+      .filter(
+        (entry) =>
+          options.rewritePortServices === undefined ||
+          options.rewritePortServices.has(entry.service),
+      )
+      .map((entry) => entry.port),
+  );
 
   for (const [name, service] of Object.entries(result.services)) {
     delete service.container_name;

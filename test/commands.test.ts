@@ -232,6 +232,27 @@ describe.skipIf(!dockerAvailable)("up", () => {
     }
   });
 
+  it("warns instead of failing on a services.<name> key for a profile-gated service", async () => {
+    writeFileSync(
+      path.join(dir, "docker-compose.yml"),
+      'services:\n  web:\n    image: busybox\n    command: ["sleep", "60"]\n  tools:\n    image: busybox\n    command: ["sleep", "60"]\n    profiles: ["debug"]\n',
+    );
+    const api = makeCheckout("wta");
+    const web = makeCheckout("wtw");
+    const stderr = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await up(context('services:\n  tools:\n    env: { LEVEL: "1" }\n'), 1, {
+        worktrees: [`api=${api}`, `web=${web}`],
+      });
+      expect(stderr.mock.calls.flat().join(" ")).toContain(
+        "services.tools: 'tools' is not in the enabled services",
+      );
+    } finally {
+      stderr.mockRestore();
+      await down(context(), 1, true).catch(() => {});
+    }
+  });
+
   it.each([0, 4, 1.5, Number.NaN])("rejects slot %s outside 1..maxSlots", async (slot) => {
     await expect(up(context(), slot, { branch: "feature/x" })).rejects.toThrow(/between 1 and 3/);
   });

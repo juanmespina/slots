@@ -39,6 +39,7 @@ import {
   BAKE_ENTITLEMENTS_OFF,
   compose,
   containerPorts,
+  declaredComposeServices,
   mainComposeModel,
   readSlotModel,
   serviceStates,
@@ -293,13 +294,28 @@ async function upUnlocked(
   const services = options.services ?? [];
   // Read-only, and read first so a wrong service name fails before any clone or write.
   const model = await mainComposeModel(config);
-  // a typo'd service key under services: would otherwise be silently ignored
+  // a typo'd service key under services: would otherwise be silently ignored. A key
+  // naming a declared but profile-disabled service is inert config, not a typo — the
+  // resolved model only lists services enabled by `profiles`, so the full declared
+  // list decides which case it is (and only gets queried when a key is missing here).
   const unknownKeys = Object.keys(config.services).filter((name) => !(name in model.services));
   if (unknownKeys.length > 0) {
-    throw new SlotsError(
-      `slots.yaml services: unknown service(s): ${unknownKeys.join(", ")}` +
-        ` (services: ${Object.keys(model.services).join(", ")})`,
+    const declared = await declaredComposeServices(config).catch(
+      // cannot tell gated from typo without the list: keep the old hard error
+      () => new Set(Object.keys(model.services)),
     );
+    for (const name of unknownKeys) {
+      if (!declared.has(name)) {
+        throw new SlotsError(
+          `slots.yaml services: unknown service(s): ${unknownKeys.join(", ")}` +
+            ` (services: ${[...declared].join(", ") || Object.keys(model.services).join(", ")})`,
+        );
+      }
+      console.warn(
+        `services.${name}: '${name}' is not in the enabled services ` +
+          "(its profile is off; its settings apply once the profile is enabled)",
+      );
+    }
   }
   const starting = servicesToStart(model, services);
   const shared = findSharedResources(
@@ -423,10 +439,25 @@ async function upUnlocked(
             ],
       ),
     );
+    // the ports that get a shifted env reference: those published by services that will
+    // run in this slot after this `up` — the ones starting now plus already-running
+    // ones. A stopped service's port still belongs to the main stack's container.
+    const slotStates = await serviceStates(slotPaths.project).catch(
+      () => new Map<string, string>(),
+    );
+    const publishing =
+      starting === null
+        ? undefined
+        : new Set([
+            ...starting,
+            ...[...slotStates]
+              .filter(([, state]) => ["running", "paused"].includes(state))
+              .map(([name]) => name),
+          ]);
     if (config.rewriteComposePorts) {
       const ports = new Set(
         publishedPorts(model)
-          .filter((entry) => !starting || starting.has(entry.service))
+          .filter((entry) => publishing === undefined || publishing.has(entry.service))
           .map((entry) => entry.port),
       );
       for (const [name, service] of Object.entries(model.services)) {
@@ -481,6 +512,7 @@ async function upUnlocked(
       ),
       serviceEnvironment: serviceEnv,
       rewriteEnvPorts: config.rewriteComposePorts,
+      rewritePortServices: publishing,
     });
     assertCloneLinksSafe(slotModel, slotRepos);
     await writePrivateFile(slotPaths.composeFile, JSON.stringify(slotModel, null, 2) + "\n");
@@ -488,7 +520,7 @@ async function upUnlocked(
       ...compose(slotPaths.project, [slotPaths.composeFile], ["config", "--quiet"], config),
     );
     // checked again on the final model: a program may have bound the port during the clones
-    await assertPortsFree(slotModel, notRunning(await serviceStates(slotPaths.project)));
+    await assertPortsFree(slotModel, notRunning(slotStates));
 
     for (const repo of cloned) {
       const dir = repoDir(slotPaths.repoDirs, repo.name);

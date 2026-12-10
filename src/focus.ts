@@ -11,9 +11,9 @@ import { createServer } from "node:net";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { publishedPorts, type ComposeModel } from "./compose.ts";
+import { asObject, publishedPorts, type ComposeModel } from "./compose.ts";
 import type { Config } from "./config.ts";
-import { readSlotModel } from "./docker.ts";
+import { readSlotModel, serviceStates } from "./docker.ts";
 import { SlotsError } from "./errors.ts";
 import { isProcessAlive, processStartTime, withLockFile } from "./lock.ts";
 import { assertSlot, paths, writePrivateFile, type CommandContext } from "./state.ts";
@@ -38,6 +38,13 @@ interface Forward {
   base: number;
   /** The port slot N publishes, where connections are forwarded. */
   target: number;
+}
+
+// the slot and portStep a generated model was written with (x-slots extension field);
+// recovering the base port needs the portStep that shifted it, not today's slots.yaml
+function recordedStep(model: ComposeModel, fallback: number): number {
+  const meta = asObject(model["x-slots"]);
+  return typeof meta?.portStep === "number" ? meta.portStep : fallback;
 }
 
 const focusFile = (config: Config): string => path.join(config.slotsDir, config.name, "focus.json");
@@ -76,9 +83,14 @@ export async function readFocusRecord(file: string): Promise<FocusRecord | null>
  * shifted port). Ephemeral (`published: 0`) and UDP entries have no canonical port to
  * claim and are left out.
  */
-export function focusForwards(model: ComposeModel, slot: number, portStep: number): Forward[] {
+export function focusForwards(
+  model: ComposeModel,
+  slot: number,
+  portStep: number,
+  running?: ReadonlySet<string>,
+): Forward[] {
   return publishedPorts(model).flatMap((entry) =>
-    entry.protocol === "udp"
+    entry.protocol === "udp" || (running !== undefined && !running.has(entry.service))
       ? []
       : [
           {
@@ -93,20 +105,22 @@ export function focusForwards(model: ComposeModel, slot: number, portStep: numbe
 }
 
 function specForwards(forwards: Forward[]): {
-  binds: { host: string; port: number; optional?: boolean }[];
+  binds: { host: string; port: number; optional?: boolean; ipv6Only?: boolean }[];
   targetHost: string;
   targetPort: number;
 }[] {
   return forwards.map(({ hostIp, base, target }) => ({
     // a compose port without host_ip binds both loopbacks like Docker does; the ::1 half
-    // is optional so an IPv6-less host only loses v6 access instead of the whole focus
+    // is optional so an IPv6-less host only loses v6 access instead of the whole focus.
+    // A `::` publish is IPv6-only: without ipv6Only the listener goes dual-stack and
+    // lets IPv4 peers through where Docker's bind does not.
     binds:
       hostIp === null
         ? [
             { host: "127.0.0.1", port: base },
             { host: "::1", port: base, optional: true },
           ]
-        : [{ host: hostIp, port: base }],
+        : [{ host: hostIp, port: base, ...(hostIp === "::" ? { ipv6Only: true } : {}) }],
     // the slot's container publishes on the same address family; a wildcard bind means
     // "any", so the shifted port is reached through that family's loopback
     targetHost:
@@ -250,14 +264,27 @@ async function focusUnlocked({ config }: CommandContext, slot: number): Promise<
   if (model === null) {
     throw new SlotsError(`slot ${slot} is not brought up: run \`slots up ${slot}\` first`);
   }
-  const forwards = focusForwards(model, slot, config.portStep);
+  // only services with a running container get a forward: binding a stopped service's
+  // base port would fail the whole focus for ports that have nothing to reach anyway.
+  // An empty ps (project never created, or the query failed) keeps every declared
+  // forward — the binds then just have no listener behind them.
+  const states = await serviceStates(slotPaths.project).catch(() => new Map<string, string>());
+  const running =
+    states.size > 0
+      ? new Set([...states].filter(([, s]) => s === "running").map(([n]) => n))
+      : undefined;
+  const forwards = focusForwards(model, slot, recordedStep(model, config.portStep), running);
   if (forwards.length === 0) {
-    throw new SlotsError(`slot ${slot} has no published ports to focus`);
+    throw new SlotsError(`slot ${slot} has no running service with a published port to focus`);
   }
-  const skipped = publishedPorts(model).filter((entry) => entry.protocol === "udp");
+  const skipped = publishedPorts(model).filter(
+    (entry) => entry.protocol === "udp" || (running !== undefined && !running.has(entry.service)),
+  );
   for (const entry of skipped) {
     console.warn(
-      `service '${entry.service}': udp port ${entry.port} is not forwarded (focus is TCP only)`,
+      entry.protocol === "udp"
+        ? `service '${entry.service}': udp port ${entry.port} is not forwarded (focus is TCP only)`
+        : `service '${entry.service}' is not running; its port ${entry.port} is not focused`,
     );
   }
 

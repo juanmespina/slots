@@ -54,6 +54,31 @@ export async function mainComposeModel(config: Config): Promise<ComposeModel> {
   );
   return JSON.parse(out) as ComposeModel;
 }
+
+// `config --services` honors profiles, so the full declared list needs every declared
+// profile enabled. Used only to explain an unknown services.<name> key — the resolved
+// model (enabled profiles only) still drives everything else.
+export async function declaredComposeServices(config: Config): Promise<Set<string>> {
+  const base = [
+    "compose",
+    ...config.composeFiles.flatMap((file) => ["-f", file]),
+    ...flagArgs(config),
+  ];
+  const cwd = { cwd: path.dirname(config.composeFiles[0] as string) };
+  const profiles = (await capture("docker", [...base, "config", "--profiles"], cwd))
+    .split("\n")
+    .filter(Boolean);
+  const services = (
+    await capture(
+      "docker",
+      [...base, ...profiles.flatMap((profile) => ["--profile", profile]), "config", "--services"],
+      cwd,
+    )
+  )
+    .split("\n")
+    .filter(Boolean);
+  return new Set(services);
+}
 // null when `up` never wrote the compose file
 export function readSlotModel(composeFile: string, slot: number): ComposeModel | null {
   if (!existsSync(composeFile)) return null;

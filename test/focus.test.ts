@@ -143,6 +143,25 @@ describe("focus", () => {
     expect(record?.binds).toEqual([{ host: "127.0.0.1", port: base }]);
   });
 
+  it("recovers the base port with the portStep the model recorded, not today's config", async () => {
+    const base = await freePort();
+    // the model was written with portStep 100 (published = base + 100), and its x-slots
+    // field records that; slots.yaml now says portStep 50 — binding base + 50 would
+    // answer nobody
+    writeSlotModel(1, { web: base });
+    const modelPath = path.join(slotDir(1), "compose.json");
+    const model = JSON.parse(readFileSync(modelPath, "utf8")) as Record<string, unknown>;
+    model["x-slots"] = { slot: 1, portStep: 100 };
+    writeFileSync(modelPath, JSON.stringify(model));
+    const changed = path.join(dir, "slots-50.yaml");
+    writeFileSync(changed, readFileSync(path.join(dir, "slots.yaml"), "utf8") + "portStep: 50\n");
+    const changedConfig = loadConfig(changed);
+
+    await httpOn(base + 100, "slot one\n");
+    await focus({ config: changedConfig }, 1);
+    expect(await fetchText(base)).toBe("slot one\n");
+  });
+
   it("switches focus between slots on the same port without touching the upstreams", async () => {
     const base = await freePort();
     writeSlotModel(1, { web: base });
@@ -276,6 +295,20 @@ describe("focusForwards", () => {
     };
     // slot 1 at portStep 100: only the fixed TCP port gets a forward
     expect(focusForwards(model, 1, 100)).toEqual([
+      { service: "web", protocol: "tcp", hostIp: null, base: 3000, target: 3100 },
+    ]);
+  });
+
+  it("skips services that are not running", () => {
+    const model: ComposeModel = {
+      services: {
+        web: { ports: [{ target: 80, published: "3100" }] },
+        admin: { ports: [{ target: 80, published: "9100" }] },
+      },
+    };
+    // after a partial up, admin's base port may be held by the main stack: it must not
+    // block focusing the services that did start
+    expect(focusForwards(model, 1, 100, new Set(["web"]))).toEqual([
       { service: "web", protocol: "tcp", hostIp: null, base: 3000, target: 3100 },
     ]);
   });
