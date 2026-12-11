@@ -126,6 +126,8 @@ async function main(): Promise<void> {
   let argv = process.argv.slice(2);
   // `exec <slot|alias>? <service> <cmd...>`: the command keeps its own flags, so its tail
   // is cut out of argv before parseArgs runs and handed to the exec branch directly.
+  // Long options (--config, --help) still belong to slots wherever they sit before `--`;
+  // short flags (-c, -la) and everything after `--` belong to the container command.
   // Only `exec` as the command word triggers this, not a value that happens to say "exec".
   let execTail: string[] = [];
   {
@@ -135,12 +137,24 @@ async function main(): Promise<void> {
       i += VALUE_OPTIONS.has(token) ? 2 : 1;
     }
     if (argv[i] === "exec") {
-      let j = i + 1;
-      while ((token = argv[j]) !== undefined && token.startsWith("-")) {
-        j += VALUE_OPTIONS.has(token) ? 2 : 1;
+      const tail = argv.slice(i + 1);
+      const sep = tail.indexOf("--");
+      const head = sep === -1 ? tail : tail.slice(0, sep);
+      const kept: string[] = [];
+      const raw: string[] = [];
+      for (let k = 0; k < head.length; k++) {
+        const t = head[k] as string;
+        if (VALUE_OPTIONS.has(t)) {
+          kept.push(t);
+          if (k + 1 < head.length) kept.push(head[++k] as string);
+        } else if (t === "-h" || t.startsWith("--")) {
+          kept.push(t);
+        } else {
+          raw.push(t);
+        }
       }
-      execTail = argv.slice(j);
-      argv = argv.slice(0, j);
+      execTail = sep === -1 ? raw : [...raw, ...tail.slice(sep + 1)];
+      argv = [...argv.slice(0, i + 1), ...kept];
     }
   }
   const { values, positionals } = parseArgs({
