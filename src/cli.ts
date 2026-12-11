@@ -16,6 +16,7 @@ import { loadConfig } from "./config.ts";
 import { focus, focusOff } from "./focus.ts";
 import { init } from "./init.ts";
 import { doctor } from "./preflight.ts";
+import { snapshot, listSnapshots, removeSnapshot, reset } from "./snapshot.ts";
 
 // which options each command understands; anything else is rejected instead of ignored
 const COMMAND_OPTIONS: Record<string, string[]> = {
@@ -30,6 +31,8 @@ const COMMAND_OPTIONS: Record<string, string[]> = {
   context: ["config", "help"],
   focus: ["config", "off", "help"],
   doctor: ["help"],
+  snapshot: ["config", "help"],
+  reset: ["config", "snapshot", "hooks", "help"],
 };
 
 const USAGE = `Usage: slots <command> [slot] [options]
@@ -58,6 +61,11 @@ Commands:
   focus <slot>                bind the slot's original published ports on the host
                               (localhost:3000 -> the slot's 3100), so fixed-port
                               logins work; 'focus --off' releases them
+  snapshot [name]             snapshot the running main database (default: default)
+  snapshot ls                 list snapshots
+  snapshot rm <name>          remove a snapshot
+  reset <slot> [service...] [--snapshot <name>] [--hooks]
+                              restore slot databases without rebuilding; hooks opt in
   doctor                      check that slots' prerequisites are installed
 
 Options:
@@ -85,24 +93,33 @@ async function main(): Promise<void> {
       worktree: { type: "string", multiple: true },
       force: { type: "boolean", default: false },
       off: { type: "boolean", default: false },
+      snapshot: { type: "string" },
+      hooks: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
   });
 
   const [command, slotArg, ...extra] = positionals;
-  const services = command === "up" ? extra : [];
+  const services = command === "up" || command === "reset" ? extra : [];
   if (values.help || !command) {
     console.log(USAGE);
     return;
   }
-  if (command !== "up" && extra.length > 0) {
+  if (
+    !["up", "reset"].includes(command) &&
+    !(command === "snapshot" && slotArg === "rm" && extra.length === 1) &&
+    extra.length > 0
+  ) {
     throw new SlotsError(`unexpected argument '${extra[0]}'`);
   }
   if (command === "doctor") {
     if (slotArg !== undefined) throw new SlotsError(`unexpected argument '${slotArg}'`);
     if (
-      ["config", "compose", "branch", "worktree"].some((k) => values[k as never] !== undefined) ||
-      values.force
+      ["config", "compose", "branch", "worktree", "snapshot"].some(
+        (k) => values[k as never] !== undefined,
+      ) ||
+      values.force ||
+      values.hooks
     ) {
       throw new SlotsError("'doctor' takes no options");
     }
@@ -120,6 +137,8 @@ async function main(): Promise<void> {
     "push",
     "context",
     "focus",
+    "snapshot",
+    "reset",
   ]);
   if (!commands.has(command)) {
     throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`);
@@ -128,8 +147,18 @@ async function main(): Promise<void> {
   if (["ls", "doctor", "init"].includes(command) && slotArg !== undefined) {
     throw new SlotsError(`unexpected argument '${slotArg}'`);
   }
-  for (const key of ["config", "compose", "branch", "worktree", "force", "off"] as const) {
-    const used = key === "force" || key === "off" ? values[key] : values[key] !== undefined;
+  for (const key of [
+    "config",
+    "compose",
+    "branch",
+    "worktree",
+    "force",
+    "off",
+    "snapshot",
+    "hooks",
+  ] as const) {
+    const used =
+      key === "force" || key === "off" || key === "hooks" ? values[key] : values[key] !== undefined;
     if (used && !(COMMAND_OPTIONS[command] ?? []).includes(key)) {
       throw new SlotsError(`'${command}' does not take --${key}`);
     }
@@ -160,6 +189,15 @@ async function main(): Promise<void> {
   const context = { config: loadConfig(values.config ?? "slots.yaml") };
 
   switch (command) {
+    case "snapshot":
+      if (slotArg === "ls") return listSnapshots(context);
+      if (slotArg === "rm") {
+        if (!extra[0]) throw new SlotsError("'snapshot rm' needs a snapshot name");
+        return removeSnapshot(context, extra[0]);
+      }
+      return snapshot(context, slotArg);
+    case "reset":
+      return reset(context, slot(), { snapshot: values.snapshot, hooks: values.hooks, services });
     case "up":
       return up(context, slot(), { branch: values.branch, worktrees: values.worktree, services });
     case "down":

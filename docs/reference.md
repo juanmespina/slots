@@ -68,6 +68,31 @@ It prints a warning, and goes on, for a bind mount of a host path outside every 
 
 Other option: `--config <file>` (default `./slots.yaml`). `slot.json` in the slot folder records, per repo, the worktree path or the clone branch, and the path of the `slots.yaml` that `up` used; everything else comes from `docker compose ls` and the slot folders.
 
+## Snapshots and reset
+
+`slots snapshot [name]` saves the main stack's data while Postgres stays running. The default name is `default`. `slots snapshot ls` lists saved snapshots; `slots snapshot rm <name>` removes one. Existing names are never overwritten: remove the old snapshot explicitly first. Names start with a letter or digit and contain only letters, digits, `.`, `_` and `-`; `..`, trailing dots and Windows reserved filenames are refused. `ls` and `rm` are command words, not snapshot names.
+
+The source project is the name resolved by `docker compose config` from the configured compose files, profiles and env files, not the slot project or `volumes.from`. Services whose image basename is `postgres` (including tags, digests and registry prefixes) are detected automatically. A custom Postgres image can opt in:
+
+```yaml
+snapshots:
+  source: db
+  engine: postgres
+  seedOnUp: true
+```
+
+`source` names a Compose service; `source` and `engine` must be supplied together. Only `postgres` is supported as an explicit engine. Other detected Postgres services are included too. `seedOnUp` defaults to false and does not require `source` for an official Postgres image.
+
+Each Postgres service is dumped with `docker compose exec -T ... pg_dump -Fc`. The custom format is compressed and consistent during concurrent writes. It contains the single database selected by the container's `POSTGRES_DB`, or `POSTGRES_USER`, or `postgres`; it does not capture roles, tablespaces or other databases. Local socket access as `POSTGRES_USER` must be allowed. Snapshot directories live at `<slotsDir>/<name>/snapshots/<snapshot>/`, with mode 0700 and files 0600 on POSIX; Windows uses inherited folder permissions. Binary dumps and `snapshot.json` (timestamp, source project, service, engine, image and format) are written into a private staging directory, then published by rename only after all entries succeed. An interrupted capture is not listed as a snapshot.
+
+`slots reset <n> [--snapshot <name>] [--hooks] [service...]` restores only the chosen slot, without rebuilding containers or changing clones or worktrees. It defaults to `default` and all snapshot services. The target Postgres service must be running with the same image. Reset terminates active database connections, drops and recreates the target database through a connection to `template1`, then runs `pg_restore --clean --if-exists --exit-on-error --no-owner --no-privileges`. This also removes tables created after the snapshot. The database user needs permission to create/drop databases and terminate connections. `template0` and `template1` are not supported target databases. Pause application writes during reset; clients must reconnect after their connections are terminated. A failed restore can leave the slot database empty or partial; fix the cause and repeat reset. Ownership and grants are not restored. Small databases reset in under five seconds in the Docker test; large dumps take longer.
+
+`hooks.onUp` runs after reset only with `--hooks`. Reset takes the normal slot lock; capture, removal and restore also share a project snapshot lock so a dump cannot disappear during restore.
+
+Other named volumes are archived with a read-only BusyBox tar container, excluding every volume mounted by a Postgres service. Capture warns when any source container using the volume is running: tar is not a consistent live database backup. **Tar restore is not supported:** reset warns and skips these entries without overwriting live mounted data. Bind mounts and anonymous volumes are not captured.
+
+With `snapshots.seedOnUp: true`, `up` restores `default` into newly created Postgres service containers after they become healthy, before `onUp`. It skips the legacy `volumes.copy` path entirely; existing service containers are never reseeded on repeat `up`. Create the default snapshot first. If seeding fails after a container is created, repeat `slots reset <n>` explicitly. Generic tar entries are not seeded. Without this setting, `volumes.copy` keeps its existing behavior.
+
 ## Slot lifecycle
 
 - `up` creates or updates a slot, `stop` and `start` pause and resume its containers, `down` removes it.

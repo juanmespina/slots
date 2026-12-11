@@ -88,6 +88,16 @@ const configSchema = z.strictObject({
       }),
     )
     .prefault({}),
+  snapshots: z
+    .strictObject({
+      source: z.string().min(1).optional(),
+      engine: z.literal("postgres").optional(),
+      seedOnUp: z.boolean().default(false),
+    })
+    .refine((value) => (value.source === undefined) === (value.engine === undefined), {
+      message: "source and engine must be specified together",
+    })
+    .prefault({}),
   volumes: z
     .strictObject({
       // true seeds every named volume of the project; a list seeds only those
@@ -129,6 +139,7 @@ export interface Config {
     string,
     { wait: boolean; memory?: string | undefined; env: Record<string, string> }
   >;
+  snapshots?: { source?: string | undefined; engine?: "postgres" | undefined; seedOnUp: boolean };
   volumes: { copy: string[] | true; from?: string };
 }
 
@@ -251,6 +262,7 @@ export function loadConfig(file: string, home: string = homedir()): Config {
     hooks: data.hooks,
     memory: data.memory,
     services: data.services,
+    snapshots: data.snapshots,
     volumes: {
       copy: data.volumes.copy,
       ...(data.volumes.from === undefined ? {} : { from: data.volumes.from }),

@@ -54,6 +54,7 @@ import {
   servicePorts,
 } from "./ports.ts";
 import { assertNoSymlinks } from "./safefs.ts";
+import { postgresServices, seedFromSnapshot } from "./snapshot.ts";
 import {
   assertSlot,
   repoDir,
@@ -558,7 +559,9 @@ async function upUnlocked(
         `bind-mount sources do not exist, and Docker would create them as empty folders:\n  ${missing.join("\n  ")}`,
       );
     }
-    await seedVolumes(slotPaths.project, slotModel, config.volumes, model.name);
+    if (!config.snapshots?.seedOnUp) {
+      await seedVolumes(slotPaths.project, slotModel, config.volumes, model.name);
+    }
     try {
       // bake refuses paths it was not granted (a dockerfile outside the build context);
       // slots.yaml is trusted input, so the entitlement check is disabled for those builds
@@ -604,6 +607,13 @@ async function upUnlocked(
       const assigned = await assignedPorts(slotPaths.project, slotModel, starting);
       for (const line of describePorts(slotModel, starting, assigned)) console.log(`  ${line}`);
       throw error;
+    }
+
+    if (config.snapshots?.seedOnUp) {
+      const fresh = postgresServices(slotModel, config.snapshots).filter(
+        (service) => !slotStates.has(service) && (starting === null || starting.has(service)),
+      );
+      if (fresh.length > 0) await seedFromSnapshot(context, slot, fresh);
     }
 
     for (const hook of config.hooks.onUp) {
