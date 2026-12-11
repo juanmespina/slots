@@ -24,6 +24,7 @@ export function validateSnapshotName(name: string): string {
   ) {
     throw new SlotsError(
       `invalid snapshot name '${name}': use letters, digits, '.', '_' or '-', starting with a letter or digit; '..' and reserved filenames are not allowed`,
+      "usage",
     );
   }
   return name;
@@ -60,11 +61,17 @@ const metadataSchema = z
   });
 export type SnapshotEntry = z.infer<typeof entrySchema>;
 export type SnapshotMetadata = z.infer<typeof metadataSchema>;
+export interface SnapshotInfo {
+  name: string;
+  timestamp: string;
+  entries: number;
+}
 
 export function postgresServices(model: ComposeModel, settings?: Config["snapshots"]): string[] {
   if (settings?.source && !Object.hasOwn(model.services, settings.source)) {
     throw new SlotsError(
       `snapshot source service '${settings.source}' is not in the compose model`,
+      "config",
     );
   }
   return Object.entries(model.services)
@@ -131,21 +138,23 @@ export function buildResetPlan(
 ): SnapshotMetadata["entries"] {
   for (const service of services) {
     if (!Object.hasOwn(model.services, service))
-      throw new SlotsError(`unknown service '${service}'`);
+      throw new SlotsError(`unknown service '${service}'`, "usage");
   }
   const entries = metadata.entries.filter(
     (entry) => services.length === 0 || services.includes(entry.service),
   );
-  if (entries.length === 0) throw new SlotsError("snapshot has no data for the requested services");
+  if (entries.length === 0)
+    throw new SlotsError("snapshot has no data for the requested services", "usage");
   for (const entry of entries) {
     if (!Object.hasOwn(model.services, entry.service))
-      throw new SlotsError(`snapshot service '${entry.service}' is not in this slot`);
+      throw new SlotsError(`snapshot service '${entry.service}' is not in this slot`, "safety");
     if (
       entry.engine === "postgres" &&
       String(model.services[entry.service]?.["image"] ?? "") !== entry.image
     ) {
       throw new SlotsError(
         `snapshot image for '${entry.service}' differs from the slot; use the same Postgres image`,
+        "safety",
       );
     }
   }
@@ -209,14 +218,15 @@ async function checksum(file: string): Promise<string> {
   return hash.digest("hex");
 }
 
-export async function snapshot(context: CommandContext, name = "default"): Promise<void> {
+export async function snapshot(context: CommandContext, name = "default"): Promise<SnapshotInfo> {
   validateSnapshotName(name);
   const { config } = context;
-  await withLockFile(config, "snapshots", async () => {
+  return withLockFile(config, "snapshots", async () => {
     const target = snapshotDir(config, name);
     if (existsSync(target))
       throw new SlotsError(
         `snapshot '${name}' already exists; remove it first with 'slots snapshot rm ${name}'`,
+        "safety",
       );
     const model = await mainComposeModel(config);
     if (!model.name) throw new SlotsError("compose did not resolve the main project name");
@@ -294,22 +304,30 @@ export async function snapshot(context: CommandContext, name = "default"): Promi
       }
       await rename(temporary, target);
       console.log(`Snapshot '${name}' saved (${entries.length} entries)`);
+      return { name, timestamp: metadata.timestamp, entries: entries.length };
     } finally {
       await rm(temporary, { recursive: true, force: true });
     }
   });
 }
 
-export async function listSnapshots({ config }: CommandContext): Promise<void> {
+export async function listSnapshots({ config }: CommandContext): Promise<SnapshotInfo[]> {
   assertNoSymlinks(path.join(config.slotsDir, config.name), snapshotRoot(config));
-  if (!existsSync(snapshotRoot(config))) return;
+  const snapshots: SnapshotInfo[] = [];
+  if (!existsSync(snapshotRoot(config))) return snapshots;
   for (const entry of (await readdir(snapshotRoot(config), { withFileTypes: true })).sort((a, b) =>
     a.name.localeCompare(b.name),
   )) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
     const metadata = await readSnapshot(config, entry.name);
+    snapshots.push({
+      name: entry.name,
+      timestamp: metadata.timestamp,
+      entries: metadata.entries.length,
+    });
     console.log(`${entry.name}\t${metadata.timestamp}\t${metadata.entries.length} entries`);
   }
+  return snapshots;
 }
 export async function removeSnapshot({ config }: CommandContext, name: string): Promise<void> {
   validateSnapshotName(name);
@@ -327,7 +345,10 @@ async function readSnapshot(config: Config, name: string): Promise<SnapshotMetad
   try {
     return metadataSchema.parse(JSON.parse(await readFile(file, "utf8")));
   } catch (error) {
-    throw new SlotsError(`snapshot '${name}' is missing or invalid: ${(error as Error).message}`);
+    throw new SlotsError(
+      `snapshot '${name}' is missing or invalid: ${(error as Error).message}`,
+      "safety",
+    );
   }
 }
 
@@ -335,6 +356,12 @@ export interface ResetOptions {
   snapshot?: string | undefined;
   hooks?: boolean | undefined;
   services?: string[] | undefined;
+}
+export interface ResetResult {
+  slot: number;
+  snapshot: string;
+  restored: string[];
+  skipped: string[];
 }
 export async function seedFromSnapshot(
   context: CommandContext,
@@ -380,12 +407,14 @@ async function resetUnlocked(
   { config }: CommandContext,
   slot: number,
   options: ResetOptions = {},
-): Promise<void> {
+): Promise<ResetResult> {
   assertSlot(config, slot);
   const name = validateSnapshotName(options.snapshot ?? "default");
   const slotPaths = paths(config, slot, readState(paths(config, slot, null).root, slot));
   const model = readSlotModel(slotPaths.composeFile, slot);
   if (!model) throw new SlotsError(`slot ${slot} has not been brought up`);
+  const restored: string[] = [];
+  const skipped: string[] = [];
   await withLockFile(config, "snapshots", async () => {
     const metadata = await readSnapshot(config, name);
     const entries = buildResetPlan(metadata, model, options.services);
@@ -393,16 +422,18 @@ async function resetUnlocked(
     for (const entry of entries) {
       const file = path.join(snapshotDir(config, name), entry.file);
       assertNoSymlinks(snapshotRoot(config), file);
-      if (!existsSync(file)) throw new SlotsError(`snapshot data missing: ${entry.file}`);
+      if (!existsSync(file)) throw new SlotsError(`snapshot data missing: ${entry.file}`, "safety");
       if (entry.engine === "postgres" && states.get(entry.service) !== "running")
         throw new SlotsError(`slot Postgres service '${entry.service}' must be running`);
       if ((await checksum(file)) !== entry.sha256)
         throw new SlotsError(
           `snapshot data checksum mismatch: ${entry.file}; slot was not changed`,
+          "safety",
         );
     }
     for (const entry of entries) {
       if (entry.engine !== "postgres") {
+        skipped.push(String(entry.volume));
         console.warn(
           `warning: skipping volume '${entry.volume}': tar restore is not supported; mounted live volumes are never overwritten`,
         );
@@ -420,6 +451,7 @@ async function resetUnlocked(
         "read",
         slotPaths.root,
       );
+      restored.push(entry.service);
       console.log(`Reset '${entry.service}' from snapshot '${name}'`);
     }
   });
@@ -430,4 +462,5 @@ async function resetUnlocked(
         { cwd: slotPaths.root },
       );
   }
+  return { slot, snapshot: name, restored, skipped };
 }

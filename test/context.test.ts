@@ -191,7 +191,7 @@ describe("showContext", () => {
     expect(out).toContain("db: exited");
     expect(out).toContain("host not published, other containers db:5432");
     expect(out).toContain("job: not created");
-    expect(out).toContain("logs: docker compose -p unit-slot1 logs -f <service>");
+    expect(out).toContain("logs: slots logs 1 <service>");
     expect(out).toContain(`api (run in ${path.join(root(1), "api")}):`);
     expect(out).toContain("test: pnpm test");
     expect(out).not.toContain("super-secret-value");

@@ -228,12 +228,12 @@ beforeAll(async () => {
   compose = replaceAll(
     compose,
     "      - db_data:/var/lib/postgresql/data",
-    `      - db_data:/var/lib/postgresql/data\n    healthcheck:\n      test: ["CMD-SHELL", "pg_isready -U postgres"]\n      interval: 1s\n      start_period: 20s`,
+    `      - db_data:/var/lib/postgresql/data\n    healthcheck:\n      test: ["CMD-SHELL", "pg_isready -U postgres"]\n      interval: 1s\n      start_period: 20s\n      retries: 60`,
   );
   compose = replaceAll(
     compose,
     "      - ./web/site:/usr/share/nginx/html:ro",
-    `      - ./web/site:/usr/share/nginx/html:ro\n    healthcheck:\n      test: ["CMD-SHELL", "wget -q -O /dev/null 127.0.0.1 || exit 1"]\n      interval: 1s\n      start_period: 10s`,
+    `      - ./web/site:/usr/share/nginx/html:ro\n    healthcheck:\n      test: ["CMD-SHELL", "wget -q -O /dev/null 127.0.0.1 || exit 1"]\n      interval: 1s\n      start_period: 10s\n      retries: 60`,
   );
   writeFileSync(path.join(main, "docker-compose.yml"), compose);
 
@@ -309,8 +309,14 @@ describe("crash-safe snapshots", () => {
           "printf from-main >/data/test.txt",
         ]),
       );
-      const captured = await command("snapshot");
+      const captured = await command("snapshot", "--json");
       expect(captured.code, describeResult(captured)).toBe(0);
+      const captureResult = JSON.parse(captured.stdout) as {
+        ok: boolean;
+        name: string;
+        entries: number;
+      };
+      expect(captureResult).toMatchObject({ ok: true, name: "default", entries: 2 });
       expect(captured.stderr).toContain("running source containers");
       expect(
         readFileSync(path.join(slotsDir, name, "snapshots", "default", "1.tar")).includes(
@@ -321,15 +327,18 @@ describe("crash-safe snapshots", () => {
         readFileSync(path.join(slotsDir, name, "snapshots", "default", "snapshot.json"), "utf8"),
       ) as { entries: { format: string }[] };
       expect(saved.entries[0]?.format).toBe("custom");
-      expect(await ok(command("snapshot", "ls"))).toContain("default");
-      await ok(command("up", "1", "--branch", "snapshot/one"));
-      await ok(command("up", "2", "--branch", "snapshot/two"));
+      const listed = JSON.parse(await ok(command("snapshot", "ls", "--json"))) as {
+        snapshots: { name: string }[];
+      };
+      expect(listed.snapshots.map((entry) => entry.name)).toEqual(["default"]);
+      await ok(command("up", "snapshot-one", "--branch", "snapshot/one"));
+      await ok(command("up", "snapshot-two", "--branch", "snapshot/two"));
       expect(await sql(`${name}-slot1`, "SELECT id, value FROM snapshot_rows ORDER BY id")).toBe(
         "1|before\n2|café",
       );
       await sql(source, "INSERT INTO snapshot_rows VALUES (3, 'main-after-snapshot')");
       await sql(`${name}-slot2`, "UPDATE snapshot_rows SET value = 'slot-two' WHERE id = 1");
-      await ok(command("up", "2", "--branch", "snapshot/two"));
+      await ok(command("up", "snapshot-two", "--branch", "snapshot/two"));
       const slotFiles = containersIn(`${name}-slot1`, "files")[0] as string;
       await ok(run("docker", ["exec", slotFiles, "sh", "-c", "printf kept >/data/slot.txt"]));
       await sql(
@@ -352,8 +361,24 @@ describe("crash-safe snapshots", () => {
           )) === "1",
       );
       const start = performance.now();
-      const restored = await command("reset", "1");
+      const restored = await command("reset", "snapshot-one", "--json");
       expect(restored.code, describeResult(restored)).toBe(0);
+      const resetResult = JSON.parse(restored.stdout) as {
+        ok: boolean;
+        alias: string;
+        slot: number;
+        snapshot: string;
+        restored: string[];
+        skipped: string[];
+      };
+      expect(resetResult).toMatchObject({
+        ok: true,
+        alias: "snapshot-one",
+        slot: 1,
+        snapshot: "default",
+        restored: ["db"],
+        skipped: ["files"],
+      });
       expect(restored.stderr).toContain("skipping volume");
       const elapsed = performance.now() - start;
       console.log(`snapshot reset elapsed: ${Math.round(elapsed)}ms`);
@@ -373,11 +398,19 @@ describe("crash-safe snapshots", () => {
       expect((await ok(run("docker", ["exec", slotFiles, "cat", "/data/slot.txt"]))).trim()).toBe(
         "kept",
       );
-      await ok(command("reset", "1", "--hooks", "db"));
+      await ok(command("reset", "snapshot-one", "--hooks", "db"));
       expect(readFileSync(hook, "utf8")).toBe("ran");
-      await ok(command("snapshot", "rm", "default"));
-      expect(await ok(command("snapshot", "ls"))).toBe("");
+      const removed = JSON.parse(await ok(command("snapshot", "rm", "default", "--json"))) as {
+        removed: string;
+      };
+      expect(removed.removed).toBe("default");
+      expect(JSON.parse(await ok(command("snapshot", "ls", "--json")))).toEqual({
+        ok: true,
+        snapshots: [],
+      });
     } finally {
+      await command("down", "snapshot-one", "--force");
+      await command("down", "snapshot-two", "--force");
       for (const project of [source, `${name}-slot1`, `${name}-slot2`]) {
         await run("docker", [
           "compose",
@@ -537,7 +570,7 @@ describe("down", () => {
 
     const result = await slots("down", "1");
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(4);
     expect(result.stderr).toContain("api: uncommitted changes");
     expect(containers(1)).toHaveLength(2);
     expect(existsSync(dirty)).toBe(true);
@@ -553,7 +586,7 @@ describe("down", () => {
 
     const result = await slots("down", "1");
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(4);
     expect(result.stderr).toContain("api: 1 commit(s) not pushed");
     expect(containers(1)).toHaveLength(2);
     expect(existsSync(api)).toBe(true);
@@ -572,7 +605,7 @@ describe("down", () => {
     git(api, "add", ".");
     git(api, "commit", "-m", "after the push");
     const result = await slots("down", "1");
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(4);
     expect(result.stderr).toContain("api: 1 commit(s) not pushed");
 
     git(api, "reset", "--hard", "HEAD~1");
@@ -846,7 +879,7 @@ describe("stop and start", () => {
     try {
       const start = await slots("start", "1");
 
-      expect(start.code).toBe(1);
+      expect(start.code).toBe(4);
       expect(start.stderr).toContain("host ports are not available");
       expect(containers(1)).toEqual([]);
     } finally {
@@ -1203,5 +1236,111 @@ describe("slots init on a fresh single-repo project", () => {
     expect(await fetchText(initPorts.api + 200)).toBe(
       `two (API_URL=http://localhost:${initPorts.api + 200})\n`,
     );
+  });
+});
+
+describe("agent-style task workflow", () => {
+  // the alias loop an agent runs: claim by task name, work from inside the clone,
+  // verify with --json, tear down by alias. The slot number is whatever up picked.
+  it("up <task> -> context/exec/logs/ls --json -> down <alias>", async () => {
+    const up = await slots("up", "agent-task", "--branch", "feature/agent", "--json");
+    expect(up.code, describeResult(up)).toBe(0);
+    const upResult = JSON.parse(up.stdout);
+    expect(upResult.ok).toBe(true);
+    const slot: number = upResult.slot;
+    expect(upResult.alias).toBe("agent-task");
+    expect(upResult.project).toBe(`${id}-slot${slot}`);
+    expect(upResult.repoDirs.web).toContain(`${id}${path.sep}${slot}${path.sep}web`);
+    expect(upResult.ports).toContainEqual(
+      expect.objectContaining({ service: "web", host: ports.web + slot * 100 }),
+    );
+    // diagnostics stayed off stdout: the payload parses as one JSON document
+    expect(() => JSON.parse(up.stdout)).not.toThrow();
+
+    try {
+      // context from inside the clone folder: no slot arg, no --config, custom slotsDir
+      const cloneDir = path.join(slotsDir, id, String(slot), "web");
+      const context = await run("node", [cli, "context", "--json"], cloneDir);
+      expect(context.code, describeResult(context)).toBe(0);
+      const info = JSON.parse(context.stdout);
+      expect(info).toMatchObject({
+        ok: true,
+        slot,
+        alias: "agent-task",
+        project: `${id}-slot${slot}`,
+      });
+      expect(info.services).toContainEqual(
+        expect.objectContaining({ name: "db", health: "healthy" }),
+      );
+
+      // exec runs a command in the service, logs come back without blocking
+      const exec = await slots("exec", "agent-task", "web", "sh", "-c", "echo agent-ok");
+      expect(exec.code, describeResult(exec)).toBe(0);
+      expect(exec.stdout).toContain("agent-ok");
+
+      const logs = await slots("logs", "agent-task", "web", "--tail", "10");
+      expect(logs.code, describeResult(logs)).toBe(0);
+
+      // ls --json carries the machine fields the workflow relies on
+      const list = await slots("ls", "--json");
+      expect(list.code, describeResult(list)).toBe(0);
+      const listing = JSON.parse(list.stdout);
+      const entry = (listing.slots as { alias?: string }[]).find((s) => s.alias === "agent-task");
+      expect(entry).toMatchObject({ slot, project: `${id}-slot${slot}`, focused: false });
+      expect(entry).toHaveProperty("composeFile");
+      expect(entry).toHaveProperty("services.web.state", "running");
+      expect(entry).toHaveProperty("memoryBytes");
+    } finally {
+      // the registry must have recorded the clone folder while the slot existed
+      const registry = JSON.parse(
+        readFileSync(path.join(homedir(), ".slots", "registry.json"), "utf8"),
+      ) as Record<string, { project: string; slot: number; alias?: string }[]>;
+      const recorded = Object.values(registry)
+        .flat()
+        .find((entry) => entry.project === `${id}-slot${slot}`);
+      expect(recorded).toMatchObject({ slot, alias: "agent-task" });
+
+      const down = await slots("down", "agent-task", "--force", "--json");
+      expect(down.code, describeResult(down)).toBe(0);
+      expect(JSON.parse(down.stdout)).toMatchObject({ ok: true, slot });
+      expect(containers(slot, undefined, true)).toEqual([]);
+    }
+
+    // down pruned the registry entry
+    const registry = JSON.parse(
+      readFileSync(path.join(homedir(), ".slots", "registry.json"), "utf8"),
+    ) as Record<string, { project: string }[]>;
+    expect(
+      Object.values(registry)
+        .flat()
+        .some((entry) => entry.project === `${id}-slot${slot}`),
+    ).toBe(false);
+  });
+
+  it("a second up with the same alias reuses the slot, and bare commands work inside it", async () => {
+    const first = await slots("up", "reused", "--branch", "feature/agent", "--json");
+    expect(first.code, describeResult(first)).toBe(0);
+    const slot = JSON.parse(first.stdout).slot;
+
+    const again = await slots("up", "reused", "--branch", "feature/agent", "--json");
+    expect(again.code, describeResult(again)).toBe(0);
+    expect(JSON.parse(again.stdout).slot).toBe(slot);
+
+    try {
+      // logs without a slot argument finds the slot from the clone folder
+      const cloneDir = path.join(slotsDir, id, String(slot), "api");
+      const logs = await run("node", [cli, "logs"], cloneDir);
+      expect(logs.code, describeResult(logs)).toBe(0);
+    } finally {
+      await ok(slots("down", "reused", "--force"));
+    }
+  });
+
+  it("a usage error under --json prints the structured error on stdout with exit 2", async () => {
+    const result = await slots("down", "no-such-task", "--json");
+    expect(result.code).toBe(2);
+    const error = JSON.parse(result.stdout);
+    expect(error).toMatchObject({ ok: false, code: "usage" });
+    expect(error.message).toContain("no-such-task");
   });
 });

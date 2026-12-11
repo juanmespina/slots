@@ -114,13 +114,13 @@ describe("snapshot CLI arguments", () => {
     [["snapshot", "rm", "a", "b"], "unexpected argument"],
     [["snapshot", "../escape"], "invalid snapshot name"],
     [["snapshot", "--hooks"], "does not take --hooks"],
-    [["reset"], "needs a slot number"],
-    [["reset", "abc"], "not a slot number"],
+    [["reset"], "not part of a slot"],
+    [["reset", "abc"], "unknown alias 'abc'"],
     [["reset", "0"], "between 1 and"],
     [["reset", "1", "--branch", "main"], "does not take --branch"],
   ])("rejects invalid arguments %j", async (args, message) => {
-    const { config } = fixture();
-    const result = await new Promise<{ code: number; stderr: string }>((resolve) => {
+    const { config, dir } = fixture();
+    const result = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
       execFile(
         "node",
         [
@@ -131,12 +131,46 @@ describe("snapshot CLI arguments", () => {
           "--config",
           config.file,
         ],
-        { encoding: "utf8" },
-        (error, _stdout, stderr) => resolve({ code: error ? 1 : 0, stderr }),
+        { cwd: dir, encoding: "utf8" },
+        (error, _stdout, stderr) =>
+          resolve({
+            code: error === null ? 0 : typeof error.code === "number" ? error.code : null,
+            stderr,
+          }),
       );
     });
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(2);
     expect(result.stderr).toContain(message);
+  });
+  it("reports reset errors in the machine-readable format", async () => {
+    const { config, dir } = fixture();
+    const result = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
+      execFile(
+        "node",
+        [
+          "--experimental-transform-types",
+          "--disable-warning=ExperimentalWarning",
+          path.resolve(import.meta.dirname, "../src/cli.ts"),
+          "reset",
+          "missing-task",
+          "--config",
+          config.file,
+          "--json",
+        ],
+        { cwd: dir, encoding: "utf8" },
+        (error, stdout) =>
+          resolve({
+            code: error === null ? 0 : typeof error.code === "number" ? error.code : null,
+            stdout,
+          }),
+      );
+    });
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stdout)).toEqual({
+      ok: false,
+      code: "usage",
+      message: "unknown alias 'missing-task'",
+    });
   });
 });
 
@@ -266,7 +300,9 @@ describe("configuration and storage", () => {
   it("lists saved metadata", async () => {
     const { config } = stored();
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    await listSnapshots({ config });
+    await expect(listSnapshots({ config })).resolves.toEqual([
+      { name: "default", timestamp: "2026-12-10T14:25:30.000Z", entries: 2 },
+    ]);
     expect(log).toHaveBeenCalledWith("default\t2026-12-10T14:25:30.000Z\t2 entries");
   });
   it("rejects malformed metadata", async () => {
@@ -370,7 +406,12 @@ describe("configuration and storage", () => {
     writeFileSync(path.join(snap, "1.tar"), "archive");
     vi.mocked(serviceStates).mockResolvedValue(new Map());
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    await reset({ config }, 1, { services: ["uploads"] });
+    await expect(reset({ config }, 1, { services: ["uploads"] })).resolves.toEqual({
+      slot: 1,
+      snapshot: "default",
+      restored: [],
+      skipped: ["files"],
+    });
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("skipping volume"));
     expect(readFileSync(path.join(snap, "1.tar"), "utf8")).toBe("archive");
   });

@@ -126,6 +126,19 @@ export async function serviceStates(project: string): Promise<Map<string, string
   return new Map(rows.map((row) => [row.Service, row.State]));
 }
 
+/** State plus healthcheck status per service; `health` is undefined when none is set. */
+export async function serviceDetails(
+  project: string,
+): Promise<Map<string, { state: string; health?: string }>> {
+  const rows = (await psRows(project)) as { Service: string; State: string; Health?: string }[];
+  return new Map(
+    rows.map((row) => [
+      row.Service,
+      { state: row.State, ...(row.Health ? { health: row.Health } : {}) },
+    ]),
+  );
+}
+
 /**
  * The host ports Docker assigned to the running containers of `project`, keyed by
  * service and `protocol/targetPort` (like `tcp/80`). Services without a running
