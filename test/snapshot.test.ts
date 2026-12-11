@@ -8,7 +8,8 @@ import {
   symlinkSync,
   statSync,
 } from "node:fs";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -39,6 +40,10 @@ vi.mock("../src/process.ts", async (original) => ({
   capture: vi.fn(),
 }));
 import { capture } from "../src/process.ts";
+vi.mock("node:child_process", async (original) => ({
+  ...(await original<typeof import("node:child_process")>()),
+  spawn: vi.fn(),
+}));
 
 const model: ComposeModel = {
   name: "shop-main",
@@ -70,6 +75,7 @@ afterEach(() => {
   vi.mocked(mainComposeModel).mockReset();
   vi.mocked(serviceStates).mockReset();
   vi.mocked(capture).mockReset();
+  vi.mocked(spawn).mockReset();
   for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 function fixture(snapshots = "") {
@@ -212,6 +218,8 @@ describe("planning", () => {
         "docker.io/library/postgres@sha256:abc",
         "postgresql:17",
         "postgrest:12",
+        "postgres-exporter:1.4",
+        "ghcr.io/acme/postgres_exporter",
         "redis:7",
       ].map((image, index) => [`db${index}`, { image }]),
     );
@@ -305,6 +313,12 @@ describe("configuration and storage", () => {
     ]);
     expect(log).toHaveBeenCalledWith("default\t2026-12-10T14:25:30.000Z\t2 entries");
   });
+  it("skips directories that are not valid snapshot names", async () => {
+    const { config, snap } = stored();
+    mkdirSync(path.join(path.dirname(snap), "bad name"));
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    await expect(listSnapshots({ config })).resolves.toHaveLength(1);
+  });
   it("rejects malformed metadata", async () => {
     const { config, snap } = stored();
     writeFileSync(path.join(snap, "snapshot.json"), "{}");
@@ -344,13 +358,36 @@ describe("configuration and storage", () => {
     expect(mainComposeModel).not.toHaveBeenCalled();
   });
   it("cleans a failed dump staging directory without publishing it", async () => {
-    const { config } = fixture();
+    const { config } = fixture("snapshots: {source: db, engine: postgres}\n");
     vi.mocked(mainComposeModel).mockResolvedValue(model);
     vi.mocked(serviceStates).mockResolvedValue(new Map());
     await expect(snapshot({ config })).rejects.toThrow("must be running");
     const root = path.join(config.slotsDir, "shop", "snapshots");
     expect(existsSync(path.join(root, "default"))).toBe(false);
     if (process.platform !== "win32") expect(statSync(root).mode & 0o777).toBe(0o700);
+  });
+  it("skips a detected Postgres service that is not running", async () => {
+    const { config } = fixture();
+    vi.mocked(mainComposeModel).mockResolvedValue(model);
+    vi.mocked(serviceStates).mockResolvedValue(new Map());
+    vi.mocked(capture).mockResolvedValue("");
+    vi.mocked(spawn).mockImplementation(() => {
+      const child = new EventEmitter() as unknown as ReturnType<typeof spawn>;
+      Object.assign(child, { stderr: new EventEmitter() });
+      process.nextTick(() => (child as unknown as EventEmitter).emit("close", 0));
+      return child;
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    await expect(snapshot({ config })).resolves.toMatchObject({ entries: 1 });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("skipping Postgres service 'db'"));
+    const saved = JSON.parse(
+      readFileSync(
+        path.join(config.slotsDir, "shop", "snapshots", "default", "snapshot.json"),
+        "utf8",
+      ),
+    ) as SnapshotMetadata;
+    expect(saved.entries.map((entry) => entry.engine)).toEqual(["volume"]);
   });
   it("reports a Postgres readiness timeout before seeding", async () => {
     const { config } = fixture();

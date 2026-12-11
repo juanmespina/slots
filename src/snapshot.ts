@@ -80,7 +80,7 @@ export function postgresServices(model: ComposeModel, settings?: Config["snapsho
         String(service["image"] ?? "")
           .split("/")
           .at(-1) ?? "";
-      return name === settings?.source || /^postgres(?:[^a-zA-Z]|$)/i.test(image);
+      return name === settings?.source || /^postgres(?::|@|$)/i.test(image);
     })
     .map(([name]) => name);
 }
@@ -235,11 +235,18 @@ export async function snapshot(context: CommandContext, name = "default"): Promi
     await mkdir(snapshotRoot(config), { recursive: true, mode: 0o700 });
     const temporary = await mkdtemp(path.join(snapshotRoot(config), ".partial-"));
     try {
+      const captured: SnapshotEntry[] = [];
       for (const entry of entries) {
         const file = path.join(temporary, entry.file);
         if (entry.engine === "postgres") {
-          if (states.get(entry.service) !== "running")
-            throw new SlotsError(`main Postgres service '${entry.service}' must be running`);
+          if (states.get(entry.service) !== "running") {
+            if (entry.service === config.snapshots?.source)
+              throw new SlotsError(`main Postgres service '${entry.service}' must be running`);
+            console.warn(
+              `warning: skipping Postgres service '${entry.service}': it is not running`,
+            );
+            continue;
+          }
           const [, args] = compose(
             model.name,
             config.composeFiles,
@@ -283,13 +290,15 @@ export async function snapshot(context: CommandContext, name = "default"): Promi
             temporary,
           );
         }
+        captured.push(entry);
       }
+      if (captured.length === 0) throw new SlotsError("no snapshot data was captured");
       const metadata: SnapshotMetadata = {
         version: 1,
         timestamp: new Date().toISOString(),
         project: model.name,
         entries: await Promise.all(
-          entries.map(async (entry) => ({
+          captured.map(async (entry) => ({
             ...entry,
             sha256: await checksum(path.join(temporary, entry.file)),
           })),
@@ -303,8 +312,8 @@ export async function snapshot(context: CommandContext, name = "default"): Promi
         await handle.close();
       }
       await rename(temporary, target);
-      console.log(`Snapshot '${name}' saved (${entries.length} entries)`);
-      return { name, timestamp: metadata.timestamp, entries: entries.length };
+      console.log(`Snapshot '${name}' saved (${captured.length} entries)`);
+      return { name, timestamp: metadata.timestamp, entries: captured.length };
     } finally {
       await rm(temporary, { recursive: true, force: true });
     }
@@ -319,6 +328,11 @@ export async function listSnapshots({ config }: CommandContext): Promise<Snapsho
     a.name.localeCompare(b.name),
   )) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    try {
+      validateSnapshotName(entry.name);
+    } catch {
+      continue;
+    }
     const metadata = await readSnapshot(config, entry.name);
     snapshots.push({
       name: entry.name,
@@ -333,7 +347,7 @@ export async function removeSnapshot({ config }: CommandContext, name: string): 
   validateSnapshotName(name);
   await withLockFile(config, "snapshots", async () => {
     const dir = snapshotDir(config, name);
-    if (!existsSync(dir)) throw new SlotsError(`snapshot '${name}' not found`);
+    if (!existsSync(dir)) throw new SlotsError(`snapshot '${name}' not found`, "usage");
     await rm(dir, { recursive: true });
     console.log(`Snapshot '${name}' removed`);
   });
