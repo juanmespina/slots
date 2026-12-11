@@ -78,7 +78,7 @@ Commands:
                               snapshots
   reset <slot|alias> [--snapshot <name>] [--hooks] [service...] [--json]
                               restore a slot's captured databases and volumes;
-                              '--hooks' runs the onUp hook if the slot stays down
+                              '--hooks' re-runs the onUp hooks after restoring
   logs [slot|alias] [service] [--tail <n>] [--follow]
                               print a slot's logs; --tail defaults to 100 so a
                               plain call never hangs
@@ -104,7 +104,7 @@ Options:
   --tail <n>            lines per service (logs; default 100)
   --follow              keep printing new lines (logs; default is one shot)
   --snapshot <name>     snapshot to restore (reset; default 'default')
-  --hooks               run onUp hooks when reset leaves the slot down
+  --hooks               re-run the onUp hooks after a reset restores
   --json                machine-readable result on stdout; diagnostics go to
                         stderr and errors print {"ok":false,"code","message"}
                         (up, down, ls, context, snapshot, reset, doctor)
