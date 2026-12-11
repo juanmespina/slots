@@ -28,12 +28,19 @@ const servers: (Server | HttpServer)[] = [];
 const slotDir = (slot: number) => path.join(config.slotsDir, config.name, String(slot));
 const focusFile = () => path.join(config.slotsDir, config.name, "focus.json");
 
+// an OS-assigned port can land in a reserved range (EACCES on bind) or so high that the
+// slot shift overflows 65535; probe a random base like commands.test.ts does
 async function freePort(): Promise<number> {
-  const probe = createServer();
-  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", () => resolve()));
-  const { port } = probe.address() as { port: number };
-  await new Promise<void>((resolve) => probe.close(() => resolve()));
-  return port;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const base = 24000 + Math.floor(Math.random() * 20000);
+    const probe = createServer();
+    const free = await new Promise<boolean>((resolve) => {
+      probe.once("error", () => resolve(false));
+      probe.listen(base, "127.0.0.1", () => probe.close(() => resolve(true)));
+    });
+    if (free) return base;
+  }
+  throw new Error("could not find a free port");
 }
 
 // the generated compose.json of a slot: published ports already shifted by slot*portStep
