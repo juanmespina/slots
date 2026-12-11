@@ -27,6 +27,7 @@ import { init } from "./init.ts";
 import { collectDoctor, doctor } from "./preflight.ts";
 import { divertStreamedOutput } from "./process.ts";
 import { lookupFolder } from "./registry.ts";
+import { listSnapshots, removeSnapshot, reset, snapshot } from "./snapshot.ts";
 
 // which options each command understands; anything else is rejected instead of ignored
 const COMMAND_OPTIONS: Record<string, string[]> = {
@@ -42,6 +43,8 @@ const COMMAND_OPTIONS: Record<string, string[]> = {
   focus: ["config", "off", "help"],
   logs: ["config", "tail", "follow", "help"],
   exec: ["config", "help"],
+  snapshot: ["config", "json", "help"],
+  reset: ["config", "snapshot", "hooks", "json", "help"],
   doctor: ["json", "help"],
 };
 
@@ -69,6 +72,13 @@ Commands:
                               print how to run and test a slot; without a slot,
                               the slot that contains the current folder
   watch <slot|alias>          run 'docker compose watch' for the slot
+  snapshot [name] [--json]    capture schema data for every configured
+                              snapshots.<name> service while it stays running;
+                              'snapshot ls' and 'snapshot rm <name>' manage stored
+                              snapshots
+  reset <slot|alias> [--snapshot <name>] [--hooks] [service...] [--json]
+                              restore a slot's captured databases and volumes;
+                              '--hooks' runs the onUp hook if the slot stays down
   logs [slot|alias] [service] [--tail <n>] [--follow]
                               print a slot's logs; --tail defaults to 100 so a
                               plain call never hangs
@@ -93,9 +103,11 @@ Options:
                         use an existing worktree for <repo> (up, repeatable)
   --tail <n>            lines per service (logs; default 100)
   --follow              keep printing new lines (logs; default is one shot)
+  --snapshot <name>     snapshot to restore (reset; default 'default')
+  --hooks               run onUp hooks when reset leaves the slot down
   --json                machine-readable result on stdout; diagnostics go to
                         stderr and errors print {"ok":false,"code","message"}
-                        (up, down, ls, context, doctor)
+                        (up, down, ls, context, snapshot, reset, doctor)
   --force               overwrite the file (init); skip the safety checks (down);
                         skip the resource safety block (up)
   --off                 release the focused slot's original ports (focus)
@@ -122,7 +134,14 @@ const EXIT_CODES: Record<ErrorCode, number> = {
 };
 
 // options that consume the next token as their value
-const VALUE_OPTIONS = new Set(["--config", "--compose", "--branch", "--worktree", "--tail"]);
+const VALUE_OPTIONS = new Set([
+  "--config",
+  "--compose",
+  "--branch",
+  "--worktree",
+  "--tail",
+  "--snapshot",
+]);
 
 async function main(): Promise<void> {
   let argv = process.argv.slice(2);
@@ -169,6 +188,8 @@ async function main(): Promise<void> {
       worktree: { type: "string", multiple: true },
       tail: { type: "string" },
       follow: { type: "boolean", default: false },
+      snapshot: { type: "string" },
+      hooks: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       force: { type: "boolean", default: false },
       off: { type: "boolean", default: false },
@@ -178,22 +199,27 @@ async function main(): Promise<void> {
   jsonRequested = values.json;
 
   const [command, slotArg, ...extra] = positionals;
-  const services = command === "up" ? extra : [];
+  const services = command === "up" || command === "reset" ? extra : [];
   if (values.help || !command) {
     console.log(USAGE);
     return;
   }
-  if (!["up", "logs", "exec"].includes(command) && extra.length > 0) {
+  if (
+    !["up", "reset", "logs", "exec"].includes(command) &&
+    !(command === "snapshot" && slotArg === "rm" && extra.length === 1) &&
+    extra.length > 0
+  ) {
     throw new SlotsError(`unexpected argument '${extra[0]}'`, "usage");
   }
   if (command === "doctor") {
     if (slotArg !== undefined) throw new SlotsError(`unexpected argument '${slotArg}'`, "usage");
     if (
-      ["config", "compose", "branch", "worktree", "tail"].some(
+      ["config", "compose", "branch", "worktree", "tail", "snapshot"].some(
         (k) => values[k as never] !== undefined,
       ) ||
       values.force ||
-      values.follow
+      values.follow ||
+      values.hooks
     ) {
       throw new SlotsError("'doctor' takes no options", "usage");
     }
@@ -219,6 +245,8 @@ async function main(): Promise<void> {
     "focus",
     "logs",
     "exec",
+    "snapshot",
+    "reset",
   ]);
   if (!commands.has(command)) {
     throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`, "usage");
@@ -237,9 +265,11 @@ async function main(): Promise<void> {
     "json",
     "tail",
     "follow",
+    "snapshot",
+    "hooks",
   ] as const) {
     const used =
-      key === "force" || key === "off" || key === "json" || key === "follow"
+      key === "force" || key === "off" || key === "json" || key === "follow" || key === "hooks"
         ? values[key]
         : values[key] !== undefined;
     if (used && !(COMMAND_OPTIONS[command] ?? []).includes(key)) {
@@ -267,6 +297,24 @@ async function main(): Promise<void> {
       return;
     }
     return ls(context);
+  }
+
+  if (command === "snapshot") {
+    const context = { config: await configFor(process.cwd(), values.config) };
+    if (slotArg === "ls") {
+      const snapshots = await listSnapshots(context);
+      if (jsonRequested) emit({ ok: true, snapshots });
+      return;
+    }
+    if (slotArg === "rm") {
+      if (extra.length !== 1) throw new SlotsError("'snapshot rm' needs a snapshot name", "usage");
+      await removeSnapshot(context, extra[0] as string);
+      if (jsonRequested) emit({ ok: true, removed: extra[0] });
+      return;
+    }
+    const saved = await snapshot(context, slotArg);
+    if (jsonRequested) emit({ ok: true, ...saved });
+    return;
   }
 
   // commands call ensurePrerequisites() after their own argument validation, so a bad
@@ -373,6 +421,15 @@ async function main(): Promise<void> {
       return push(context, target.slot);
     case "focus":
       return focus(context, target.slot);
+    case "reset": {
+      const result = await reset(context, target.slot, {
+        snapshot: values.snapshot,
+        services,
+        hooks: values.hooks || undefined,
+      });
+      if (jsonRequested) emit({ ok: true, alias: target.alias, ...result });
+      return;
+    }
     default:
       throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`, "usage");
   }

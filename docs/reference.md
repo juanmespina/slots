@@ -68,6 +68,31 @@ It prints a warning, and goes on, for a bind mount of a host path outside every 
 
 Other option: `--config <file>` (default `./slots.yaml`). `slot.json` in the slot folder records, per repo, the worktree path or the clone branch, and the path of the `slots.yaml` that `up` used; everything else comes from `docker compose ls` and the slot folders.
 
+## Snapshots and reset
+
+`slots snapshot [name] [--json]` saves the main stack's data while Postgres stays running. The default name is `default`. `slots snapshot ls` lists saved snapshots; `slots snapshot rm <name>` removes one. `--json` returns the saved snapshot for capture and `snapshots` for `ls`. Existing names are never overwritten: remove the old snapshot explicitly first. Names start with a letter or digit and contain only letters, digits, `.`, `_` and `-`; `..`, trailing dots and Windows reserved filenames are refused. `ls` and `rm` are command words, not snapshot names.
+
+The source project is the name resolved by `docker compose config` from the configured compose files, profiles and env files, not the slot project or `volumes.from`. Services whose image basename is `postgres` (including tags, digests and registry prefixes) are detected automatically. A custom Postgres image can opt in:
+
+```yaml
+snapshots:
+  source: db
+  engine: postgres
+  seedOnUp: true
+```
+
+`source` names a Compose service; `source` and `engine` must be supplied together. Only `postgres` is supported as an explicit engine. Other detected Postgres services are included too. `seedOnUp` defaults to false and does not require `source` for an official Postgres image.
+
+Each Postgres service is dumped with `docker compose exec -T ... pg_dump -Fc`. The custom format is compressed and consistent during concurrent writes. It contains the single database selected by the container's `POSTGRES_DB`, or `POSTGRES_USER`, or `postgres`; it does not capture roles, tablespaces or other databases. Local socket access as `POSTGRES_USER` must be allowed. Snapshot directories live at `<slotsDir>/<name>/snapshots/<snapshot>/`, with mode 0700 and files 0600 on POSIX; Windows uses inherited folder permissions. Binary dumps and `snapshot.json` (timestamp, source project, service, engine, image and format) are written into a private staging directory, then published by rename only after all entries succeed. An interrupted capture is not listed as a snapshot.
+
+`slots reset <slot|alias> [--snapshot <name>] [--hooks] [service...] [--json]` restores only the chosen slot, without rebuilding containers or changing clones or worktrees. It defaults to `default` and all snapshot services. `--json` returns `slot`, `alias` (when present), `snapshot`, `restored` and `skipped`. The target Postgres service must be running with the same image. Reset terminates active database connections, drops and recreates the target database through a connection to `template1`, then runs `pg_restore --clean --if-exists --exit-on-error --no-owner --no-privileges`. This also removes tables created after the snapshot. The database user needs permission to create/drop databases and terminate connections. `template0` and `template1` are not supported target databases. Pause application writes during reset; clients must reconnect after their connections are terminated. A failed restore can leave the slot database empty or partial; fix the cause and repeat reset. Ownership and grants are not restored. Small databases reset in under five seconds in the Docker test; large dumps take longer.
+
+`hooks.onUp` runs after reset only with `--hooks`. Reset takes the normal slot lock; capture, removal and restore also share a project snapshot lock so a dump cannot disappear during restore.
+
+Other named volumes are archived with a read-only BusyBox tar container, excluding every volume mounted by a Postgres service. Capture warns when any source container using the volume is running: tar is not a consistent live database backup. **Tar restore is not supported:** reset warns and skips these entries without overwriting live mounted data. Bind mounts and anonymous volumes are not captured.
+
+With `snapshots.seedOnUp: true`, `up` restores `default` into newly created Postgres service containers after they become healthy, before `onUp`. It skips the legacy `volumes.copy` path entirely; existing service containers are never reseeded on repeat `up`. Create the default snapshot first. If seeding fails after a container is created, repeat `slots reset <n>` explicitly. Generic tar entries are not seeded. Without this setting, `volumes.copy` keeps its existing behavior.
+
 ## Slot lifecycle
 
 - `up` creates or updates a slot, `stop` and `start` pause and resume its containers, `down` removes it.
@@ -143,7 +168,7 @@ The resolved model comes from `docker compose config --format json`. `compose:` 
 
 Every command that takes a slot number also takes a task alias: `slots up fix-login` picks the lowest free slot under `maxSlots` and records `fix-login` in that slot's `slot.json` (`alias`). `slots up --branch feat/x` without a name derives the alias from the branch leaf (`feat/x` → `x`). An all-digit argument is always a slot number; alias characters are letters, digits, `.`, `_` and `-` (64 max). An unknown alias is a usage error; on `up` it creates a new slot.
 
-`up` also writes each slot root and worktree path into `~/.slots/registry.json` (`{configFile, project, slot, alias}` per folder). With no slot argument, `context`, `logs`, `exec`, `stop`, `start`, `push`, `down`, `focus` and `up` find the slot the current folder belongs to — through the registry first (which is why a custom `slotsDir` works), then by scanning `slotsDir` for slots the registry predates. `down` removes the entries; entries whose folder vanished are pruned on the next lookup. The registry is a cache over `slot.json`, updated under a `registry.lock/` mkdir lock and replaced atomically.
+`up` also writes each slot root and worktree path into `~/.slots/registry.json` (`{configFile, project, slot, alias}` per folder). With no slot argument, `context`, `logs`, `exec`, `stop`, `start`, `push`, `down`, `focus`, `reset` and `up` find the slot the current folder belongs to — through the registry first (which is why a custom `slotsDir` works), then by scanning `slotsDir` for slots the registry predates. `down` removes the entries; entries whose folder vanished are pruned on the next lookup. The registry is a cache over `slot.json`, updated under a `registry.lock/` mkdir lock and replaced atomically.
 
 ## `slots logs` and `slots exec`
 
@@ -153,7 +178,7 @@ Every command that takes a slot number also takes a task alias: `slots up fix-lo
 
 ## Machine contract (`--json`)
 
-`up`, `down`, `ls`, `context` and `doctor` take `--json`: the result object prints as the only stdout output and every diagnostic line goes to stderr. Failures print `{"ok":false,"code":"<code>","message":"<message>"}` on stdout. Exit codes: `0` ok, `1` general error, `2` usage or config error (bad arguments, unknown alias, missing `slots.yaml`), `3` the slot or registry is locked by a live process, `4` a safety check refused (uncommitted/unpushed work on `down`, busy host ports, or the resource floor on `up`).
+`up`, `down`, `ls`, `context`, `snapshot`, `reset` and `doctor` take `--json`: the result object prints as the only stdout output and every diagnostic line goes to stderr. Failures print `{"ok":false,"code":"<code>","message":"<message>"}` on stdout. Exit codes: `0` ok, `1` general error, `2` usage or config error (bad arguments, unknown alias, missing `slots.yaml`), `3` the slot, snapshot store or registry is locked by a live process, `4` a safety check refused (uncommitted/unpushed work on `down`, busy host ports or the resource floor on `up`, or a corrupt/incompatible snapshot on `reset`).
 
 `ls --json` and `context --json` include the slot's `alias`, the `focused` flag, the Compose `project` name, the `composeFile` path, per-service `state` and `health`, resolved host ports, and (`ls`) live `memoryBytes` summed from `docker stats`.
 

@@ -263,6 +263,170 @@ afterAll(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
+describe("crash-safe snapshots", () => {
+  it("resets one live slot exactly in under five seconds without touching main or slot two", async () => {
+    const name = `${id}-snap`;
+    const source = `${name}-main`;
+    const composeFile = path.join(tmp, "snapshot-compose.yaml");
+    const snapshotConfig = path.join(tmp, "snapshot-slots.yaml");
+    writeFileSync(
+      composeFile,
+      `name: ${source}\nservices:\n  db:\n    image: postgres:17-alpine\n    environment:\n      POSTGRES_PASSWORD: snapshot-secret\n    volumes:\n      - data:/var/lib/postgresql/data\n    healthcheck:\n      test: [CMD-SHELL, "pg_isready -U postgres"]\n      interval: 1s\n      retries: 60\n  files:\n    image: busybox:1.37\n    command: [sleep, '3600']\n    volumes:\n      - files:/data\nvolumes:\n  data: {}\n  files: {}\n`,
+    );
+    writeFileSync(
+      snapshotConfig,
+      `name: ${name}\ncompose: ${composeFile.replaceAll("\\", "/")}\nslotsDir: ${slotsDir.replaceAll("\\", "/")}\nrepos:\n  - name: api\n    path: ${path.join(main, "api").replaceAll("\\", "/")}\n    branchFrom: main\nsnapshots:\n  seedOnUp: true\nhooks:\n  onUp:\n    - node -e "require('node:fs').writeFileSync('reset-hook', 'ran')"\n`,
+    );
+    const command = (...args: string[]) => run("node", [cli, ...args, "--config", snapshotConfig]);
+    const sql = (project: string, query: string) =>
+      ok(
+        run("docker", [
+          "exec",
+          containersIn(project, "db")[0] as string,
+          "psql",
+          "-U",
+          "postgres",
+          "-tA",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-c",
+          query,
+        ]),
+      ).then((out) => out.trim());
+    try {
+      await ok(run("docker", ["compose", "-f", composeFile, "up", "-d", "--wait"]));
+      await sql(
+        source,
+        "CREATE TABLE snapshot_rows(id integer primary key, value text); INSERT INTO snapshot_rows VALUES (1, 'before'), (2, 'café');",
+      );
+      const mainId = containersIn(source, "db")[0];
+      await ok(
+        run("docker", [
+          "exec",
+          containersIn(source, "files")[0] as string,
+          "sh",
+          "-c",
+          "printf from-main >/data/test.txt",
+        ]),
+      );
+      const captured = await command("snapshot", "--json");
+      expect(captured.code, describeResult(captured)).toBe(0);
+      const captureResult = JSON.parse(captured.stdout) as {
+        ok: boolean;
+        name: string;
+        entries: number;
+      };
+      expect(captureResult).toMatchObject({ ok: true, name: "default", entries: 2 });
+      expect(captured.stderr).toContain("running source containers");
+      expect(
+        readFileSync(path.join(slotsDir, name, "snapshots", "default", "1.tar")).includes(
+          Buffer.from("test.txt"),
+        ),
+      ).toBe(true);
+      const saved = JSON.parse(
+        readFileSync(path.join(slotsDir, name, "snapshots", "default", "snapshot.json"), "utf8"),
+      ) as { entries: { format: string }[] };
+      expect(saved.entries[0]?.format).toBe("custom");
+      const listed = JSON.parse(await ok(command("snapshot", "ls", "--json"))) as {
+        snapshots: { name: string }[];
+      };
+      expect(listed.snapshots.map((entry) => entry.name)).toEqual(["default"]);
+      await ok(command("up", "snapshot-one", "--branch", "snapshot/one"));
+      await ok(command("up", "snapshot-two", "--branch", "snapshot/two"));
+      expect(await sql(`${name}-slot1`, "SELECT id, value FROM snapshot_rows ORDER BY id")).toBe(
+        "1|before\n2|café",
+      );
+      await sql(source, "INSERT INTO snapshot_rows VALUES (3, 'main-after-snapshot')");
+      await sql(`${name}-slot2`, "UPDATE snapshot_rows SET value = 'slot-two' WHERE id = 1");
+      await ok(command("up", "snapshot-two", "--branch", "snapshot/two"));
+      const slotFiles = containersIn(`${name}-slot1`, "files")[0] as string;
+      await ok(run("docker", ["exec", slotFiles, "sh", "-c", "printf kept >/data/slot.txt"]));
+      await sql(
+        `${name}-slot1`,
+        "DROP TABLE snapshot_rows; CREATE TABLE accidental(value text); INSERT INTO accidental VALUES ('broken')",
+      );
+      const before = containersIn(`${name}-slot1`, "db");
+      const hook = path.join(slotsDir, name, "1", "reset-hook");
+      rmSync(hook);
+      const active = sql(
+        `${name}-slot1`,
+        "SET application_name = 'slots-reset-test'; SELECT pg_sleep(60)",
+      ).catch(() => "terminated");
+      await waitFor(
+        "active reset connection",
+        async () =>
+          (await sql(
+            `${name}-slot1`,
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'slots-reset-test'",
+          )) === "1",
+      );
+      const start = performance.now();
+      const restored = await command("reset", "snapshot-one", "--json");
+      expect(restored.code, describeResult(restored)).toBe(0);
+      const resetResult = JSON.parse(restored.stdout) as {
+        ok: boolean;
+        alias: string;
+        slot: number;
+        snapshot: string;
+        restored: string[];
+        skipped: string[];
+      };
+      expect(resetResult).toMatchObject({
+        ok: true,
+        alias: "snapshot-one",
+        slot: 1,
+        snapshot: "default",
+        restored: ["db"],
+        skipped: ["files"],
+      });
+      expect(restored.stderr).toContain("skipping volume");
+      const elapsed = performance.now() - start;
+      console.log(`snapshot reset elapsed: ${Math.round(elapsed)}ms`);
+      expect(elapsed).toBeLessThan(5000);
+      expect(await active).toBe("terminated");
+      expect(existsSync(hook)).toBe(false);
+      expect(await sql(`${name}-slot1`, "SELECT id, value FROM snapshot_rows ORDER BY id")).toBe(
+        "1|before\n2|café",
+      );
+      expect(await sql(`${name}-slot1`, "SELECT to_regclass('accidental') IS NULL")).toBe("t");
+      expect(await sql(source, "SELECT count(*) FROM snapshot_rows")).toBe("3");
+      expect(await sql(`${name}-slot2`, "SELECT value FROM snapshot_rows WHERE id = 1")).toBe(
+        "slot-two",
+      );
+      expect(containersIn(source, "db")[0]).toBe(mainId);
+      expect(containersIn(`${name}-slot1`, "db")).toEqual(before);
+      expect((await ok(run("docker", ["exec", slotFiles, "cat", "/data/slot.txt"]))).trim()).toBe(
+        "kept",
+      );
+      await ok(command("reset", "snapshot-one", "--hooks", "db"));
+      expect(readFileSync(hook, "utf8")).toBe("ran");
+      const removed = JSON.parse(await ok(command("snapshot", "rm", "default", "--json"))) as {
+        removed: string;
+      };
+      expect(removed.removed).toBe("default");
+      expect(JSON.parse(await ok(command("snapshot", "ls", "--json")))).toEqual({
+        ok: true,
+        snapshots: [],
+      });
+    } finally {
+      await command("down", "snapshot-one", "--force");
+      await command("down", "snapshot-two", "--force");
+      for (const project of [source, `${name}-slot1`, `${name}-slot2`]) {
+        await run("docker", [
+          "compose",
+          "-f",
+          composeFile,
+          "-p",
+          project,
+          "down",
+          "--volumes",
+          "--remove-orphans",
+        ]);
+      }
+    }
+  });
+});
+
 describe("two slots at once", () => {
   it("up 1 and up 2 run together without collisions", async () => {
     const [first, second] = await Promise.all([

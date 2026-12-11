@@ -144,7 +144,7 @@ export async function registerFolders(
   });
 }
 
-/** Drops every entry pointing at `project` slot `slot` (called by `down` and `reset`). */
+/** Drops every entry pointing at `project` slot `slot` (called by `down`). */
 export async function unregisterSlot(
   project: string,
   slot: number,
