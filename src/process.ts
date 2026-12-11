@@ -44,12 +44,12 @@ export function capture(
 
 const STREAM_TAIL = 15;
 
-// where the child's stdout is forwarded; --json moves it to stderr so stdout stays payload-only
+// where child stdout is forwarded; --json moves it to stderr so stdout stays payload-only
 let streamedOut: NodeJS.WriteStream = process.stdout;
 
-/** Routes streamed child output to stderr so `--json` output stays machine-readable. */
-export function divertStreamedOutput(): void {
-  streamedOut = process.stderr;
+/** Routes streamed and hook child stdout to stderr so `--json` output stays machine-readable. */
+export function divertStreamedOutput(divert = true): void {
+  streamedOut = divert ? process.stderr : process.stdout;
 }
 
 /**
@@ -118,7 +118,15 @@ export function interactive(
 /** Runs a shell command line (used for user hooks). */
 export function shell(commandLine: string, options: RunOptions = {}): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(commandLine, { ...options, shell: true, stdio: "inherit" });
+    const diverted = streamedOut !== process.stdout;
+    const child = spawn(commandLine, {
+      ...options,
+      shell: true,
+      stdio: diverted ? ["inherit", "pipe", "inherit"] : "inherit",
+    });
+    if (diverted) {
+      child.stdout?.on("data", (chunk: Buffer) => streamedOut.write(chunk));
+    }
     child.on("error", (error) => reject(new ProcessError(commandLine, null, error.message)));
     child.on("close", (code) => {
       if (code === 0) return resolve();

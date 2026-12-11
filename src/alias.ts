@@ -58,13 +58,17 @@ export function lowestFreeSlot(config: Config): number {
   );
 }
 
-/** Alias -> slot for every slot that recorded one in slot.json. */
-export function aliasesInUse(config: Config): Map<string, number> {
-  const found = new Map<string, number>();
+/** Alias -> slots for every slot that recorded one in slot.json. */
+export function aliasesInUse(config: Config): Map<string, number[]> {
+  const found = new Map<string, number[]>();
   for (const slot of usedSlots(config)) {
     try {
       const alias = readState(paths(config, slot, null).root, slot)?.alias;
-      if (alias !== undefined) found.set(alias, slot);
+      if (alias !== undefined) {
+        const slots = found.get(alias);
+        if (slots) slots.push(slot);
+        else found.set(alias, [slot]);
+      }
     } catch {
       // an unreadable slot.json is skipped here; the command that touches it reports it
     }
@@ -72,7 +76,18 @@ export function aliasesInUse(config: Config): Map<string, number> {
   return found;
 }
 
-/** The slot an alias names, or undefined when no slot recorded it. */
+/**
+ * The slot an alias names, or undefined when no slot recorded it. Throws when several
+ * slots share the alias so a command never guesses which one to touch.
+ */
 export function slotForAlias(config: Config, alias: string): number | undefined {
-  return aliasesInUse(config).get(alias);
+  const slots = aliasesInUse(config).get(alias);
+  if (!slots || slots.length === 0) return undefined;
+  if (slots.length > 1) {
+    throw new SlotsError(
+      `alias '${alias}' matches multiple slots (${slots.join(", ")}); pass a slot number`,
+      "usage",
+    );
+  }
+  return slots[0];
 }

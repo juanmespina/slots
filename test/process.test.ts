@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -56,6 +57,82 @@ describe("shell", () => {
   it("rejects with the exit code when the command fails", async () => {
     await expect(shell("exit 3")).rejects.toThrow(ProcessError);
     await expect(shell("exit 3")).rejects.toThrow(/exit 3/);
+  });
+
+  it("sends hook stdout to stderr when output is diverted for --json", async () => {
+    const run = (body: string) =>
+      new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+        execFile(
+          process.execPath,
+          [
+            "--experimental-transform-types",
+            "--disable-warning=ExperimentalWarning",
+            "--input-type=module",
+            "-e",
+            body,
+          ],
+          { cwd: path.resolve(import.meta.dirname, "..") },
+          (error, stdout, stderr) => {
+            resolve({
+              code: typeof error?.code === "number" ? error.code : 0,
+              stdout,
+              stderr,
+            });
+          },
+        );
+      });
+
+    const ok = await run(`
+      import { divertStreamedOutput, shell } from "./src/process.ts";
+      divertStreamedOutput();
+      await shell("echo hook-ran-ok");
+      process.stdout.write(JSON.stringify({ ok: true }) + "\\n");
+    `);
+    expect(ok.code).toBe(0);
+    expect(JSON.parse(ok.stdout)).toEqual({ ok: true });
+    expect(ok.stderr).toContain("hook-ran-ok");
+
+    const fail = await run(`
+      import { divertStreamedOutput, shell } from "./src/process.ts";
+      divertStreamedOutput();
+      try {
+        await shell("echo hook-before-fail && exit 2");
+      } catch {
+        process.stdout.write(JSON.stringify({ ok: false }) + "\\n");
+        process.exitCode = 1;
+      }
+    `);
+    expect(fail.code).toBe(1);
+    expect(JSON.parse(fail.stdout)).toEqual({ ok: false });
+    expect(fail.stderr).toContain("hook-before-fail");
+  });
+});
+
+describe("interactive", () => {
+  it("preserves binary bytes and blank lines verbatim when stdout is piped", async () => {
+    const payload = Buffer.from([0x00, 0xff, 0xfe, 0x0a, 0x0a, 0x61, 0x0d, 0x0a, 0x0a, 0x62]);
+    const out = await new Promise<Buffer>((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [
+          "--experimental-transform-types",
+          "--disable-warning=ExperimentalWarning",
+          "--input-type=module",
+          "-e",
+          `import { interactive } from "./src/process.ts";
+           await interactive(process.execPath, [
+             "-e",
+             "process.stdout.write(Buffer.from([0x00, 0xff, 0xfe, 0x0a, 0x0a, 0x61, 0x0d, 0x0a, 0x0a, 0x62]))",
+           ]);`,
+        ],
+        { cwd: path.resolve(import.meta.dirname, ".."), encoding: "buffer" },
+        (error, stdout) => {
+          if (error) reject(error);
+          else resolve(stdout);
+        },
+      );
+    });
+    expect(out.equals(payload)).toBe(true);
   });
 });
 

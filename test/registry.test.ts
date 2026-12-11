@@ -57,12 +57,44 @@ describe("registerFolders and lookupFolder", () => {
     mkdirSync(root, { recursive: true });
     await registerFolders(entry, [root], home);
     expect(JSON.parse(readFileSync(registryFile(home), "utf8"))).toMatchObject({
-      [realpathSync.native(root)]: entry,
+      [realpathSync.native(root)]: [entry],
     });
 
     rmSync(root, { recursive: true });
     expect(await lookupFolder(root, home)).toBeNull();
     expect((await registeredFolders(home)).size).toBe(0);
+  });
+
+  it("rejects a worktree shared by two slots until one of them is removed", async () => {
+    const root1 = slotDir("1");
+    const root2 = slotDir("2");
+    const shared = path.join(home, "shared-api");
+    mkdirSync(root1, { recursive: true });
+    mkdirSync(root2, { recursive: true });
+    mkdirSync(shared, { recursive: true });
+    const first = { configFile: "/x/slots.yaml", project: "shop-slot1", slot: 1, alias: "task-a" };
+    const second = { configFile: "/x/slots.yaml", project: "shop-slot2", slot: 2, alias: "task-b" };
+    await registerFolders(first, [root1, shared], home);
+    await registerFolders(second, [root2, shared], home);
+
+    await expect(lookupFolder(shared, home)).rejects.toThrow(/several slots/);
+    expect(await lookupFolder(root1, home)).toEqual(first);
+    expect(await lookupFolder(root2, home)).toEqual(second);
+
+    await unregisterSlot(second.project, second.slot, home);
+    expect(await lookupFolder(shared, home)).toEqual(first);
+
+    await registerFolders(second, [root2, shared], home);
+    await unregisterSlot(first.project, first.slot, home);
+    expect(await lookupFolder(shared, home)).toEqual(second);
+  });
+
+  it("still reads legacy single-entry registry files", async () => {
+    const root = slotDir("2");
+    mkdirSync(root, { recursive: true });
+    mkdirSync(path.dirname(registryFile(home)), { recursive: true });
+    writeFileSync(registryFile(home), JSON.stringify({ [realpathSync.native(root)]: entry }));
+    expect(await lookupFolder(root, home)).toEqual(entry);
   });
 
   it("does not match a sibling that only shares the path prefix", async () => {

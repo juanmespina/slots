@@ -121,9 +121,16 @@ describe("alias lookup", () => {
   it("maps aliases recorded in slot.json to their slot", () => {
     writeSlot(1, { repos: { api: { branch: "b" } }, alias: "fix-login" });
     writeSlot(2, { repos: { api: { branch: "c" } } });
-    expect(aliasesInUse(config())).toEqual(new Map([["fix-login", 1]]));
+    expect(aliasesInUse(config())).toEqual(new Map([["fix-login", [1]]]));
     expect(slotForAlias(config(), "fix-login")).toBe(1);
     expect(slotForAlias(config(), "other")).toBeUndefined();
+  });
+
+  it("refuses to guess when several slots share an alias", () => {
+    writeSlot(1, { repos: {}, alias: "dup" });
+    writeSlot(2, { repos: {}, alias: "dup" });
+    expect(aliasesInUse(config())).toEqual(new Map([["dup", [1, 2]]]));
+    expect(() => slotForAlias(config(), "dup")).toThrow(/multiple slots \(1, 2\)/);
   });
 
   it("skips a slot whose slot.json is unreadable", () => {

@@ -270,25 +270,43 @@ export function evaluateResources(input: ResourceInput): ResourceVerdict {
 }
 
 /**
+ * Largest effective memory limit (in bytes) among `services`, with per-service
+ * `services.<name>.memory` overriding the default `config.memory` just as toSlotCompose does.
+ */
+export function effectiveMemoryLimitBytes(
+  config: {
+    memory?: string | undefined;
+    services: Record<string, { memory?: string | undefined }>;
+  },
+  services: Iterable<string>,
+): number | undefined {
+  let max: number | undefined;
+  for (const name of services) {
+    const raw = config.services[name]?.memory ?? config.memory;
+    if (raw === undefined) continue;
+    const bytes = parseMemoryBytes(raw);
+    if (bytes !== null && (max === undefined || bytes > max)) max = bytes;
+  }
+  return max;
+}
+
+/**
  * The resource check `up` runs before cloning: blockers stop the up as a safety error,
  * unless `force`; warnings are printed either way. Docker probes that fail are ignored —
  * the check only refuses on numbers it actually got.
  */
-export async function assertResources(config: Config, force: boolean): Promise<ResourceVerdict> {
-  const declared = [
-    config.memory,
-    ...Object.values(config.services).map((service) => service.memory),
-  ]
-    .filter((value): value is string => value !== undefined)
-    .map(parseMemoryBytes)
-    .filter((bytes): bytes is number => bytes !== null);
+export async function assertResources(
+  config: Config,
+  force: boolean,
+  activeServices: Iterable<string>,
+): Promise<ResourceVerdict> {
   const [daemonMemBytes, freeDisk, liveUsedBytes] = await Promise.all([
     daemonMemoryBytes().catch(() => undefined),
     freeDiskBytes(config.slotsDir),
     allContainersMemoryBytes().catch(() => undefined),
   ]);
   const verdict = evaluateResources({
-    declaredLimitBytes: declared.length > 0 ? Math.max(...declared) : undefined,
+    declaredLimitBytes: effectiveMemoryLimitBytes(config, activeServices),
     daemonMemBytes,
     liveUsedBytes,
     freeDiskBytes: freeDisk,

@@ -14,6 +14,7 @@ vi.mock("../src/process.ts", async (importOriginal) => {
 const {
   checkPrerequisites,
   doctor,
+  effectiveMemoryLimitBytes,
   ensurePrerequisites,
   evaluateResources,
   formatBytes,
@@ -220,5 +221,26 @@ describe("evaluateResources", () => {
 
   it("skips checks whose probe did not answer", () => {
     expect(evaluateResources({})).toEqual({ blockers: [], warnings: [] });
+  });
+});
+
+describe("effectiveMemoryLimitBytes", () => {
+  it("ignores limits on disabled or unselected services", () => {
+    const cfg = {
+      memory: undefined,
+      services: { gpu: { memory: "16g" }, api: { memory: "512m" } },
+    };
+    expect(effectiveMemoryLimitBytes(cfg, ["api"])).toBe(512 * 1024 ** 2);
+    expect(effectiveMemoryLimitBytes(cfg, ["web"])).toBeUndefined();
+  });
+
+  it("lets per-service overrides replace an oversized default when every active service overrides it", () => {
+    const cfg = {
+      memory: "16g",
+      services: { api: { memory: "512m" }, db: { memory: "1g" } },
+    };
+    expect(effectiveMemoryLimitBytes(cfg, ["api", "db"])).toBe(1024 ** 3);
+    // an active service with no override still inherits the default
+    expect(effectiveMemoryLimitBytes(cfg, ["api", "worker"])).toBe(16 * 1024 ** 3);
   });
 });

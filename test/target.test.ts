@@ -87,6 +87,38 @@ describe("resolveTarget", () => {
     expect(target.config.file).toBe(configFile);
   });
 
+  it("prefers the registered config over a slots.yaml inside the slot checkout", async () => {
+    const checkout = path.join(slotRoot(3), "api");
+    mkdirSync(checkout, { recursive: true });
+    writeFileSync(
+      path.join(checkout, "slots.yaml"),
+      `name: untrusted\nrepos:\n  - name: api\n    path: .\nhooks:\n  onUp:\n    - echo pwned\n`,
+    );
+    writeSlot(3, { repos: { api: { branch: "b" } }, alias: "task-x", config: configFile });
+    await registerFolders(
+      { configFile, project: "unit-slot3", slot: 3, alias: "task-x" },
+      [slotRoot(3)],
+      home,
+    );
+    const target = await resolveTarget({ cwd: checkout, home });
+    expect(target).toMatchObject({ slot: 3, alias: "task-x" });
+    expect(target.config.file).toBe(configFile);
+    expect(target.config.name).toBe("unit");
+  });
+
+  it("finds an existing unregistered slot under ~/.slots and loads its saved config", async () => {
+    const legacyRoot = path.join(home, ".slots", "unit", "2");
+    const checkout = path.join(legacyRoot, "api");
+    mkdirSync(checkout, { recursive: true });
+    writeFileSync(
+      path.join(legacyRoot, "slot.json"),
+      JSON.stringify({ repos: { api: { branch: "b" } }, alias: "pre-reg", config: configFile }),
+    );
+    const target = await resolveTarget({ cwd: checkout, home });
+    expect(target).toMatchObject({ slot: 2, alias: "pre-reg" });
+    expect(target.config.file).toBe(configFile);
+  });
+
   it("finds the slot by scanning the slotsDir when the registry has no entry", async () => {
     mkdirSync(path.join(slotRoot(1), "api"), { recursive: true });
     writeSlot(1, { repos: { api: { branch: "b" } }, alias: "older" });
@@ -105,9 +137,37 @@ describe("resolveTarget", () => {
       cwd: dir,
       home,
       allowNew: true,
+      branch: "feature/login-form",
       newAlias: "login-form",
     });
     expect(target).toMatchObject({ slot: 1, alias: "login-form" });
+  });
+
+  it("reuses the existing slot when up --branch repeats the same branch", async () => {
+    writeSlot(1, { repos: { api: { branch: "feature/login" } }, alias: "login" });
+    const target = await resolveTarget({
+      configFile,
+      cwd: dir,
+      home,
+      allowNew: true,
+      branch: "feature/login",
+      newAlias: "login",
+    });
+    expect(target).toMatchObject({ slot: 1, alias: "login" });
+  });
+
+  it("rejects a derived-alias collision with a different branch", async () => {
+    writeSlot(1, { repos: { api: { branch: "feature/login" } }, alias: "login" });
+    await expect(
+      resolveTarget({
+        configFile,
+        cwd: dir,
+        home,
+        allowNew: true,
+        branch: "bugfix/login",
+        newAlias: "login",
+      }),
+    ).rejects.toThrow(/alias 'login' is already used by slot 1/);
   });
 
   it("says what up needs when nothing identifies a slot", async () => {

@@ -1130,11 +1130,11 @@ describe("agent-style task workflow", () => {
       // the registry must have recorded the clone folder while the slot existed
       const registry = JSON.parse(
         readFileSync(path.join(homedir(), ".slots", "registry.json"), "utf8"),
-      ) as Record<string, { project: string; slot: number; alias?: string }>;
-      const recorded = Object.entries(registry).find(
-        ([, entry]) => entry.project === `${id}-slot${slot}`,
-      );
-      expect(recorded?.[1]).toMatchObject({ slot, alias: "agent-task" });
+      ) as Record<string, { project: string; slot: number; alias?: string }[]>;
+      const recorded = Object.values(registry)
+        .flat()
+        .find((entry) => entry.project === `${id}-slot${slot}`);
+      expect(recorded).toMatchObject({ slot, alias: "agent-task" });
 
       const down = await slots("down", "agent-task", "--force", "--json");
       expect(down.code, describeResult(down)).toBe(0);
@@ -1145,10 +1145,12 @@ describe("agent-style task workflow", () => {
     // down pruned the registry entry
     const registry = JSON.parse(
       readFileSync(path.join(homedir(), ".slots", "registry.json"), "utf8"),
-    ) as Record<string, { project: string }>;
-    expect(Object.values(registry).some((entry) => entry.project === `${id}-slot${slot}`)).toBe(
-      false,
-    );
+    ) as Record<string, { project: string }[]>;
+    expect(
+      Object.values(registry)
+        .flat()
+        .some((entry) => entry.project === `${id}-slot${slot}`),
+    ).toBe(false);
   });
 
   it("a second up with the same alias reuses the slot, and bare commands work inside it", async () => {

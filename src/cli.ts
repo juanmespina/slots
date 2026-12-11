@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { aliasForBranch } from "./alias.ts";
 import {
   down,
   exec,
+  findSlotFromFolder,
   logs,
   ls,
   push,
@@ -279,6 +281,7 @@ async function main(): Promise<void> {
       configFile: values.config,
       cwd: process.cwd(),
       allowNew: true,
+      branch: values.branch,
       newAlias: values.branch === undefined ? undefined : aliasForBranch(values.branch),
     });
     const result = await up({ config: target.config }, target.slot, {
@@ -375,15 +378,27 @@ async function main(): Promise<void> {
   }
 }
 
-// Where a command without --config finds its slots.yaml: ./slots.yaml when it exists,
-// else the one the registry recorded for the slot that contains cwd.
+// Where a command without --config finds its slots.yaml: the slot's recorded config when
+// cwd is inside a slot folder (registry, then ~/.slots scan), else ./slots.yaml.
 async function configFor(cwd: string, configFile: string | undefined) {
   if (configFile !== undefined) return loadConfig(configFile);
+  const registered = await lookupFolder(cwd);
+  if (registered) return loadConfig(registered.configFile);
+  try {
+    const found = findSlotFromFolder(cwd, path.join(homedir(), ".slots"));
+    if (found.config !== undefined) return loadConfig(found.config);
+  } catch (error) {
+    if (
+      !(error instanceof SlotsError) ||
+      !error.message.startsWith("this folder is not part of a slot")
+    ) {
+      throw error;
+    }
+  }
   if (existsSync(path.join(cwd, "slots.yaml"))) {
     return loadConfig(path.join(cwd, "slots.yaml"));
   }
-  const registered = await lookupFolder(cwd);
-  return loadConfig(registered?.configFile ?? "slots.yaml");
+  return loadConfig("slots.yaml");
 }
 
 main().catch((error: unknown) => {

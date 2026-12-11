@@ -67,7 +67,7 @@ import {
   type CommandContext,
   type SlotState,
 } from "./state.ts";
-import { assertAlias, isSlotNumber, lowestFreeSlot, slotForAlias } from "./alias.ts";
+import { aliasesInUse, assertAlias, isSlotNumber, lowestFreeSlot, slotForAlias } from "./alias.ts";
 
 export { SlotsError } from "./errors.ts";
 export { assertPortsFree } from "./ports.ts";
@@ -339,9 +339,17 @@ async function upUnlocked(
   // defined when a repo needs a clone, which is the only place it is read
   const cloneBranch = branch as string;
   if (branch !== undefined) await assertBranchName(branch);
-  if (options.alias !== undefined) assertAlias(options.alias);
+  if (options.alias !== undefined) {
+    assertAlias(options.alias);
+    const other = (aliasesInUse(config).get(options.alias) ?? []).find((s) => s !== slot);
+    if (other !== undefined) {
+      throw new SlotsError(
+        `alias '${options.alias}' is already used by slot ${other}; choose another task name`,
+        "usage",
+      );
+    }
+  }
   await ensurePrerequisites();
-  await assertResources(config, options.force === true);
   const services = options.services ?? [];
   // Read-only, and read first so a wrong service name fails before any clone or write.
   const model = await mainComposeModel(config);
@@ -370,6 +378,7 @@ async function upUnlocked(
     }
   }
   const starting = servicesToStart(model, services);
+  await assertResources(config, options.force === true, starting ?? Object.keys(model.services));
   const shared = findSharedResources(
     model,
     config.repos.map((repo) => repo.path),
@@ -1693,7 +1702,8 @@ export function execArgs(service: string, cmd: string[], stdinIsTTY: boolean): s
 
 /**
  * Runs `cmd` inside `service` of the slot. With no terminal on stdin (an agent, a pipe)
- * compose gets `-T`; with a terminal the session is fully interactive.
+ * compose gets `-T`; stdio is inherited either way so binary output and blank lines pass
+ * through untouched.
  */
 export async function exec(
   context: CommandContext,
@@ -1713,11 +1723,7 @@ export async function exec(
     execArgs(service, cmd, tty),
     context.config,
   );
-  if (tty) {
-    await interactive(...args, { cwd: slotPaths.root });
-  } else {
-    await stream(...args, { cwd: slotPaths.root });
-  }
+  await interactive(...args, { cwd: slotPaths.root });
 }
 
 /** The config and slot a command targets: explicit number, alias, or the folder's slot. */
@@ -1730,10 +1736,12 @@ export interface SlotTarget {
 /**
  * Resolves `<slot | alias>` (or no argument, from the folder) to a slot and its config.
  *
- * Config lookup order: `--config`, `./slots.yaml` when it exists, then the registry entry
- * for `cwd` — so any command works inside a clone or worktree without flags even when the
- * project uses a custom slotsDir. With `allowNew` (`up`), an unknown alias or a folder
- * outside every slot picks the lowest free slot instead of failing.
+ * Config lookup order: `--config`, the registry entry for `cwd`, a folder scan of the
+ * default `~/.slots` directory (for pre-registry slots), then `./slots.yaml`. Checking
+ * the slot's recorded config before `./slots.yaml` keeps a container-writable checkout
+ * from shadowing the trusted config that created the slot. With `allowNew` (`up`), an
+ * unknown alias or a folder outside every slot picks the lowest free slot instead of
+ * failing.
  */
 export async function resolveTarget(options: {
   arg?: string | undefined;
@@ -1741,18 +1749,39 @@ export async function resolveTarget(options: {
   cwd: string;
   home?: string | undefined;
   allowNew?: boolean | undefined;
+  branch?: string | undefined;
   newAlias?: string | undefined;
 }): Promise<SlotTarget> {
   const { arg, cwd } = options;
   const home = options.home ?? homedir();
   let configFile = options.configFile;
   let registered = null;
+  let scanned: { slot: number; config: string | undefined; root: string } | null = null;
   if (configFile === undefined) {
-    if (existsSync(path.join(cwd, "slots.yaml"))) {
-      configFile = path.join(cwd, "slots.yaml");
+    registered = await lookupFolder(cwd, home);
+    if (registered) {
+      configFile = registered.configFile;
     } else {
-      registered = await lookupFolder(cwd, home);
-      configFile = registered?.configFile;
+      try {
+        scanned = findSlotFromFolder(cwd, path.join(home, ".slots"));
+        if (scanned.config !== undefined) {
+          configFile = scanned.config;
+        } else if (arg === undefined) {
+          throw new SlotsError(
+            `slot ${scanned.slot} has no saved config (made by an older slots); pass --config`,
+          );
+        }
+      } catch (error) {
+        if (
+          !(error instanceof SlotsError) ||
+          !error.message.startsWith("this folder is not part of a slot")
+        ) {
+          throw error;
+        }
+      }
+      if (configFile === undefined && existsSync(path.join(cwd, "slots.yaml"))) {
+        configFile = path.join(cwd, "slots.yaml");
+      }
     }
   }
   const config = loadConfig(configFile ?? "slots.yaml");
@@ -1775,6 +1804,10 @@ export async function resolveTarget(options: {
       ...(registered.alias === undefined ? {} : { alias: registered.alias }),
     };
   }
+  if (scanned) {
+    const alias = readState(scanned.root, scanned.slot)?.alias;
+    return { config, slot: scanned.slot, ...(alias === undefined ? {} : { alias }) };
+  }
   try {
     const found = findSlotFromFolder(cwd, config.slotsDir, config.name);
     const alias = readState(found.root, found.slot)?.alias;
@@ -1787,6 +1820,25 @@ export async function resolveTarget(options: {
         "usage",
       );
     }
-    return { config, slot: lowestFreeSlot(config), alias: assertAlias(options.newAlias) };
+    const alias = assertAlias(options.newAlias);
+    const known = slotForAlias(config, alias);
+    if (known !== undefined) {
+      const state = readState(paths(config, known, null).root, known);
+      const branches = Object.values(state?.repos ?? {}).flatMap((repo) =>
+        "branch" in repo ? [repo.branch] : [],
+      );
+      if (
+        options.branch !== undefined &&
+        branches.length > 0 &&
+        branches.every((existing) => existing === options.branch)
+      ) {
+        return { config, slot: known, alias };
+      }
+      throw new SlotsError(
+        `alias '${alias}' is already used by slot ${known}; pass an explicit task name or slot number`,
+        "usage",
+      );
+    }
+    return { config, slot: lowestFreeSlot(config), alias };
   }
 }
