@@ -44,6 +44,14 @@ export function capture(
 
 const STREAM_TAIL = 15;
 
+// where the child's stdout is forwarded; --json moves it to stderr so stdout stays payload-only
+let streamedOut: NodeJS.WriteStream = process.stdout;
+
+/** Routes streamed child output to stderr so `--json` output stays machine-readable. */
+export function divertStreamedOutput(): void {
+  streamedOut = process.stderr;
+}
+
 /**
  * Runs a command with its output forwarded to the terminal. Blank lines are dropped (Docker
  * Compose redraws progress by clearing lines, which reads as blank runs on a pipe), and the
@@ -66,7 +74,7 @@ export function stream(command: string, args: string[], options: RunOptions = {}
       }
     };
     child.stdout?.on("data", (chunk: Buffer) =>
-      forward(chunk.toString("utf8"), "out", (text) => process.stdout.write(text)),
+      forward(chunk.toString("utf8"), "out", (text) => streamedOut.write(text)),
     );
     child.stderr?.on("data", (chunk: Buffer) =>
       forward(chunk.toString("utf8"), "err", (text) => process.stderr.write(text)),
@@ -77,13 +85,32 @@ export function stream(command: string, args: string[], options: RunOptions = {}
         const line = pending[key];
         pending[key] = "";
         if (line.trim() === "") continue;
-        (key === "out" ? process.stdout : process.stderr).write(`${line}\n`);
+        (key === "out" ? streamedOut : process.stderr).write(`${line}\n`);
         tail.push(line);
         if (tail.length > STREAM_TAIL) tail.shift();
       }
       if (code === 0) return resolve();
       // a close with no code after a kill means the timeout fired
       reject(new ProcessError(`${command} ${args.join(" ")}`, code, tail.join("\n"), child.killed));
+    });
+  });
+}
+
+/**
+ * Runs a command attached to the terminal: stdin, stdout and stderr pass straight through,
+ * so an interactive program (a shell inside `slots exec`) works like a direct call.
+ */
+export function interactive(
+  command: string,
+  args: string[],
+  options: RunOptions = {},
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { ...options, stdio: "inherit" });
+    child.on("error", (error) => reject(new ProcessError(command, null, error.message)));
+    child.on("close", (code) => {
+      if (code === 0) return resolve();
+      reject(new ProcessError(`${command} ${args.join(" ")}`, code, ""));
     });
   });
 }

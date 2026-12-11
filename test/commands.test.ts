@@ -777,7 +777,7 @@ describe.skipIf(!dockerAvailable)("down with a folder that is not a clone", () =
   it("does not block on an empty repo folder", async () => {
     const ctx = context();
     mkdirSync(path.join(dir, "slots", "unit", "1", "api"), { recursive: true });
-    await expect(down(ctx, 1, false)).resolves.toBeUndefined();
+    await expect(down(ctx, 1, false)).resolves.toMatchObject({ slot: 1 });
   });
 });
 

@@ -24,8 +24,9 @@ import {
   valuePortReferences,
 } from "./env.ts";
 import { focusedSlot, releaseFocus } from "./focus.ts";
-import { ensurePrerequisites } from "./preflight.ts";
-import { capture, shell, shellQuote, stream } from "./process.ts";
+import { assertResources, ensurePrerequisites, formatBytes, slotMemoryBytes } from "./preflight.ts";
+import { capture, interactive, shell, shellQuote, stream } from "./process.ts";
+import { lookupFolder, registerFolders, unregisterSlot } from "./registry.ts";
 import {
   checkoutBranch,
   cloneRepo,
@@ -42,6 +43,7 @@ import {
   declaredComposeServices,
   mainComposeModel,
   readSlotModel,
+  serviceDetails,
   serviceStates,
 } from "./docker.ts";
 import { SlotsError } from "./errors.ts";
@@ -65,6 +67,7 @@ import {
   type CommandContext,
   type SlotState,
 } from "./state.ts";
+import { assertAlias, isSlotNumber, lowestFreeSlot, slotForAlias } from "./alias.ts";
 
 export { SlotsError } from "./errors.ts";
 export { assertPortsFree } from "./ports.ts";
@@ -86,6 +89,20 @@ export interface UpOptions {
   worktrees?: string[] | undefined;
   /** Services to start; empty or missing means all. Compose adds their `depends_on`. */
   services?: string[] | undefined;
+  /** Task name to record in slot.json and the registry (`slots up <task>`). */
+  alias?: string | undefined;
+  /** Skips the resource safety block (low disk, oversized memory limit). */
+  force?: boolean | undefined;
+}
+
+/** What a finished `up` reports; `up --json` prints it as the result payload. */
+export interface UpResult {
+  slot: number;
+  alias?: string | undefined;
+  project: string;
+  composeFile: string;
+  repoDirs: Record<string, string>;
+  ports: PortInfo[];
 }
 
 async function resolveWorktree(repo: string, raw: string): Promise<string> {
@@ -271,13 +288,44 @@ function warnShiftedEnvPorts(
   }
 }
 
+export interface PortInfo {
+  service: string;
+  /** Host port the slot publishes; undefined while an ephemeral port is unassigned. */
+  host?: number | undefined;
+  target: number;
+}
+
+/** The structured form of describePorts, for --json payloads. */
+export function portInfos(
+  model: ComposeModel,
+  only: Set<string> | null,
+  assigned: ReadonlyMap<string, ReadonlyMap<string, number>>,
+): PortInfo[] {
+  const ports: PortInfo[] = [];
+  for (const [name, service] of Object.entries(model.services)) {
+    if (only && !only.has(name)) continue;
+    for (const port of servicePorts(service)) {
+      if (!port.published) continue;
+      const host = isEphemeralPort(port.published)
+        ? assignedPort(assigned, name, port)
+        : Number(port.published);
+      ports.push({
+        service: name,
+        target: Number(port.target),
+        ...(host === undefined ? {} : { host }),
+      });
+    }
+  }
+  return ports;
+}
+
 export const up = locked(upUnlocked);
 
 async function upUnlocked(
   context: CommandContext,
   slot: number,
   options: UpOptions = {},
-): Promise<void> {
+): Promise<UpResult> {
   const { config } = context;
   const worktrees = await parseWorktrees(config, options.worktrees ?? []);
   const { branch } = options;
@@ -285,12 +333,15 @@ async function upUnlocked(
   if (branch === undefined && cloned.length > 0) {
     throw new SlotsError(
       `'up' needs --branch <name> to clone: ${cloned.map((repo) => repo.name).join(", ")}`,
+      "usage",
     );
   }
   // defined when a repo needs a clone, which is the only place it is read
   const cloneBranch = branch as string;
   if (branch !== undefined) await assertBranchName(branch);
+  if (options.alias !== undefined) assertAlias(options.alias);
   await ensurePrerequisites();
+  await assertResources(config, options.force === true);
   const services = options.services ?? [];
   // Read-only, and read first so a wrong service name fails before any clone or write.
   const model = await mainComposeModel(config);
@@ -332,8 +383,12 @@ async function upUnlocked(
   }
 
   const { root } = paths(config, slot, null);
+  const stored = readState(root, slot);
+  // a re-`up` keeps the task name it was created with unless a new one is given
+  const alias = options.alias ?? stored?.alias;
   const wanted: SlotState = {
     config: config.file,
+    ...(alias === undefined ? {} : { alias }),
     repos: Object.fromEntries(
       config.repos.map((repo) => {
         const worktree = worktrees.get(repo.name);
@@ -356,7 +411,7 @@ async function upUnlocked(
   );
 
   // every switching clone is validated before any is deleted, so a failure leaves them all
-  const switching = cloneToWorktreeSwitches(slot, root, readState(root, slot), wanted);
+  const switching = cloneToWorktreeSwitches(slot, root, stored, wanted);
   for (const name of switching) {
     const dir = path.join(root, name);
     const problems = await deletionProblems(dir, false);
@@ -597,6 +652,19 @@ async function upUnlocked(
         config,
       );
       await warnUnhealthy(slotPaths, noWait, config);
+      // the slot exists from here on: index its folders so commands run from inside a
+      // clone or worktree find it without a slot argument or --config
+      await registerFolders(
+        {
+          configFile: config.file,
+          project: slotPaths.project,
+          slot,
+          ...(alias === undefined ? {} : { alias }),
+        },
+        [slotPaths.root, ...config.repos.flatMap((repo) => worktreeOf(wanted, repo.name) ?? [])],
+      ).catch((error: unknown) => {
+        console.warn(`could not update the slots registry: ${(error as Error).message}`);
+      });
     } catch (error) {
       console.log(`\nslot ${slot} did not come up. Its folders and ports:`);
       for (const [name, dir] of Object.entries(slotPaths.repoDirs))
@@ -610,10 +678,20 @@ async function upUnlocked(
       await shell(renderTemplate(hook, templates, shellQuote), { cwd: slotPaths.root });
     }
 
-    console.log(`\nSlot ${slot} is up. Work in these folders and push with git:`);
+    console.log(
+      `\nSlot ${slot}${alias === undefined ? "" : ` (${alias})`} is up. Work in these folders and push with git:`,
+    );
     for (const [name, dir] of Object.entries(slotPaths.repoDirs)) console.log(`  ${name}: ${dir}`);
     const assigned = await assignedPorts(slotPaths.project, slotModel, starting);
     for (const line of describePorts(slotModel, starting, assigned)) console.log(`  ${line}`);
+    return {
+      slot,
+      alias,
+      project: slotPaths.project,
+      composeFile: slotPaths.composeFile,
+      repoDirs: slotPaths.repoDirs,
+      ports: portInfos(slotModel, starting, assigned),
+    };
   } catch (error) {
     // a clone left on the source's detached HEAD looks like --branch was ignored; say so
     for (const repo of cloned) {
@@ -932,7 +1010,11 @@ async function printLosses(
 
 export const down = locked(downUnlocked);
 
-async function downUnlocked(context: CommandContext, slot: number, force: boolean): Promise<void> {
+async function downUnlocked(
+  context: CommandContext,
+  slot: number,
+  force: boolean,
+): Promise<{ slot: number; project: string }> {
   const { config } = context;
   await ensurePrerequisites();
   const state = readStateForDown(paths(config, slot, null).root, slot, force);
@@ -950,6 +1032,7 @@ async function downUnlocked(context: CommandContext, slot: number, force: boolea
       throw new SlotsError(
         `slot ${slot} has work that would be lost:\n  ${problems.join("\n  ")}\n` +
           "Commit and push from the clone folders, or use --force.",
+        "safety",
       );
     }
   }
@@ -984,7 +1067,11 @@ async function downUnlocked(context: CommandContext, slot: number, force: boolea
         "a program is holding files open there (a running 'slots watch' is the usual cause)",
     );
   }
+  await unregisterSlot(slotPaths.project, slot).catch((error: unknown) => {
+    console.warn(`could not update the slots registry: ${(error as Error).message}`);
+  });
   console.log(`Slot ${slot} removed.`);
+  return { slot, project: slotPaths.project };
 }
 
 // Docker turns a missing bind-mount source into an empty folder, which almost always hides
@@ -1211,14 +1298,6 @@ interface ComposeProject {
   Status: string;
 }
 
-async function worktreeLabel(dir: string): Promise<string> {
-  const branch = await capture("git", ["-C", dir, "branch", "--show-current"]).then(
-    (out) => out.trim() || "(detached)",
-    () => "unknown",
-  );
-  return `worktree ${dir} (${branch})`;
-}
-
 async function branchLabel(dir: string): Promise<string> {
   if (!existsSync(path.join(dir, ".git"))) return "missing";
   // a corrupt .git or unborn HEAD is 'unknown'; only a real detached commit is '(detached)'
@@ -1253,7 +1332,28 @@ export async function push(context: CommandContext, slot: number): Promise<void>
   }
 }
 
-export async function ls(context: CommandContext): Promise<void> {
+/** One slot's state as `ls` gathers it; `ls --json` prints the whole list as the payload. */
+export interface SlotInfo {
+  slot: number;
+  alias?: string | undefined;
+  focused: boolean;
+  project: string;
+  composeFile: string;
+  status: string;
+  repos: {
+    name: string;
+    dir: string;
+    kind: "clone" | "worktree";
+    branch: string;
+  }[];
+  services: Record<string, { state: string; health?: string }>;
+  ports: PortInfo[];
+  /** Live RAM of the slot's containers, when Docker could report it. */
+  memoryBytes?: number | undefined;
+  error?: string | undefined;
+}
+
+export async function ls(context: CommandContext, collect?: SlotInfo[]): Promise<void> {
   const { config } = context;
   await ensurePrerequisites();
   const projects = JSON.parse(
@@ -1279,34 +1379,79 @@ export async function ls(context: CommandContext): Promise<void> {
       state = readState(paths(config, slot, null).root, slot);
     } catch (error) {
       console.log(`slot ${slot}  ${(error as Error).message}`);
+      collect?.push({
+        slot,
+        focused: focused === slot,
+        project: `${config.name}-slot${slot}`,
+        composeFile: "",
+        status: "error",
+        repos: [],
+        services: {},
+        ports: [],
+        error: (error as Error).message,
+      });
       continue;
     }
     const slotPaths = paths(config, slot, state);
     const missing = existsSync(slotPaths.composeFile) ? "not running" : "not brought up";
+    const info: SlotInfo = {
+      slot,
+      alias: state?.alias,
+      focused: focused === slot,
+      project: slotPaths.project,
+      composeFile: slotPaths.composeFile,
+      status: status.get(slotPaths.project) ?? missing,
+      repos: [],
+      services: {},
+      ports: [],
+    };
+    collect?.push(info);
     console.log(
-      `slot ${slot}  ${status.get(slotPaths.project) ?? missing}${focused === slot ? "  (focused)" : ""}`,
+      `slot ${slot}${info.alias === undefined ? "" : ` (${info.alias})`}  ${info.status}${info.focused ? "  (focused)" : ""}`,
     );
-    for (const line of await Promise.all(
-      Object.entries(slotPaths.repoDirs).map(async ([name, dir]) =>
-        worktreeOf(state, name)
-          ? `  ${name}: ${await worktreeLabel(dir)}`
-          : `  ${name}: ${await branchLabel(dir)}  ${dir}`,
-      ),
-    )) {
-      console.log(line);
-    }
+    const labels = await Promise.all(
+      Object.entries(slotPaths.repoDirs).map(async ([name, dir]) => {
+        const worktree = worktreeOf(state, name);
+        const branch = worktree !== undefined ? await worktreeBranch(dir) : await branchLabel(dir);
+        info.repos.push({
+          name,
+          dir,
+          kind: worktree !== undefined ? "worktree" : "clone",
+          branch,
+        });
+        return worktree !== undefined
+          ? `  ${name}: worktree ${dir} (${branch})`
+          : `  ${name}: ${branch}  ${dir}`;
+      }),
+    );
+    for (const line of labels) console.log(line);
     if (existsSync(slotPaths.composeFile)) {
       try {
         const model = JSON.parse(await readFile(slotPaths.composeFile, "utf8")) as ComposeModel;
         // services that never had a container keep their port hidden: it was never bound
-        const created = new Set((await serviceStates(slotPaths.project)).keys());
+        const details = await serviceDetails(slotPaths.project);
+        const created = new Set(details.keys());
+        info.services = Object.fromEntries(details);
         const assigned = await assignedPorts(slotPaths.project, model, created);
+        info.ports = portInfos(model, created, assigned);
         for (const line of describePorts(model, created, assigned)) console.log(`  ${line}`);
+        info.memoryBytes = await slotMemoryBytes(slotPaths.project).catch(() => undefined);
+        if (info.memoryBytes !== undefined && info.memoryBytes > 0) {
+          console.log(`  memory: ${formatBytes(info.memoryBytes)} live`);
+        }
       } catch {
         console.log(`  (could not read ${slotPaths.composeFile})`);
       }
     }
   }
+}
+
+// branchLabel without the "missing" fallback differences: a worktree always has .git data
+async function worktreeBranch(dir: string): Promise<string> {
+  return capture("git", ["-C", dir, "branch", "--show-current"]).then(
+    (out) => out.trim() || "(detached)",
+    () => "unknown",
+  );
 }
 
 function isInside(parent: string, child: string): boolean {
@@ -1355,10 +1500,15 @@ export function findSlotFromFolder(
     }
   }
   const [first, ...others] = matches;
-  if (!first) throw new SlotsError("this folder is not part of a slot; pass a slot number");
+  if (!first) {
+    throw new SlotsError("this folder is not part of a slot; pass a slot number", "usage");
+  }
   if (others.length > 0) {
     const list = matches.map((match) => match.root).join(", ");
-    throw new SlotsError(`this folder is part of several slots (${list}); pass a slot number`);
+    throw new SlotsError(
+      `this folder is part of several slots (${list}); pass a slot number`,
+      "usage",
+    );
   }
   return first;
 }
@@ -1389,34 +1539,77 @@ export function locateSlot(options: {
   return { config: loadConfig(found.config), slot: found.slot };
 }
 
+/** What `context` gathers; `context --json` prints it as the result payload. */
+export interface ContextInfo {
+  slot: number;
+  alias?: string | undefined;
+  project: string;
+  composeFile: string;
+  broughtUp: boolean;
+  focused: boolean;
+  repos: { name: string; dir: string; kind: "clone" | "worktree"; branch: string }[];
+  services: {
+    name: string;
+    state: string;
+    health?: string | undefined;
+    ports: { host: string; hostPort?: number | undefined; target: number }[];
+  }[];
+  logs: string;
+  commands: { repo: string; dir: string | undefined; name: string; command: string }[];
+}
+
 /** Prints how to use slot `slot`: folders, services with addresses, logs and repo commands. */
-export async function showContext(config: Config, slot: number): Promise<void> {
+export async function showContext(config: Config, slot: number): Promise<ContextInfo> {
   assertSlot(config, slot);
   const state = readState(paths(config, slot, null).root, slot);
   const slotPaths = paths(config, slot, state);
-  console.log(`slot ${slot} (${config.name})`);
+  const info: ContextInfo = {
+    slot,
+    alias: state?.alias,
+    project: slotPaths.project,
+    composeFile: slotPaths.composeFile,
+    broughtUp: false,
+    focused: (await focusedSlot(config)) === slot,
+    repos: [],
+    services: [],
+    logs: `slots logs ${slot} <service>`,
+    commands: [],
+  };
+  console.log(
+    `slot ${slot} (${config.name})${info.alias === undefined ? "" : ` alias ${info.alias}`}`,
+  );
   const model = readSlotModel(slotPaths.composeFile, slot);
   if (!model) {
     console.log(`Slot ${slot} was never brought up. Run: slots up ${slot}`);
-    return;
+    return info;
   }
+  info.broughtUp = true;
 
   await ensurePrerequisites();
   console.log("repos:");
   for (const [name, dir] of Object.entries(slotPaths.repoDirs)) {
-    const label = worktreeOf(state, name)
-      ? await worktreeLabel(dir)
-      : `clone ${dir} (${await branchLabel(dir)})`;
-    console.log(`  ${name}: ${label}`);
+    const worktree = worktreeOf(state, name);
+    const kind = worktree !== undefined ? "worktree" : "clone";
+    const branch = worktree !== undefined ? await worktreeBranch(dir) : await branchLabel(dir);
+    info.repos.push({ name, dir, kind, branch });
+    const label = kind === "worktree" ? `worktree ${dir}` : `clone ${dir}`;
+    console.log(`  ${name}: ${label} (${branch})`);
   }
 
-  const states = await serviceStates(slotPaths.project);
+  const details = await serviceDetails(slotPaths.project);
   const assigned = await assignedPorts(slotPaths.project, model, null);
   console.log("services:");
   for (const [name, service] of Object.entries(model.services)) {
-    const state = states.get(name);
-    console.log(`  ${name}: ${state ?? "not created"}`);
-    if (!state) continue;
+    const detail = details.get(name);
+    const entry: ContextInfo["services"][number] = {
+      name,
+      state: detail?.state ?? "not created",
+      health: detail?.health,
+      ports: [],
+    };
+    info.services.push(entry);
+    console.log(`  ${name}: ${entry.state}${detail?.health ? ` (${detail.health})` : ""}`);
+    if (!detail) continue;
     for (const port of servicePorts(service)) {
       let host = "not published";
       if (port.published) {
@@ -1424,18 +1617,176 @@ export async function showContext(config: Config, slot: number): Promise<void> {
           ? assignedPort(assigned, name, port)
           : Number(port.published);
         host = bound === undefined ? "not assigned yet" : `localhost:${bound}`;
+        entry.ports.push({
+          host,
+          hostPort: bound,
+          target: Number(port.target),
+        });
       }
       console.log(`    host ${host}, other containers ${name}:${String(port.target)}`);
     }
   }
-  console.log(`logs: docker compose -p ${slotPaths.project} logs -f <service>`);
+  console.log(
+    `logs: slots logs ${slot} <service> (docker compose -p ${slotPaths.project} logs -f)`,
+  );
 
   const withCommands = config.repos.filter((repo) => Object.keys(repo.commands).length > 0);
   if (withCommands.length > 0) console.log("commands:");
   for (const repo of withCommands) {
     console.log(`  ${repo.name} (run in ${slotPaths.repoDirs[repo.name]}):`);
     for (const [name, command] of Object.entries(repo.commands)) {
+      info.commands.push({
+        repo: repo.name,
+        dir: slotPaths.repoDirs[repo.name],
+        name,
+        command,
+      });
       console.log(`    ${name}: ${command}`);
     }
+  }
+  return info;
+}
+
+/**
+ * The logs of a slot. `--tail` defaults to 100 so a plain call always returns; `--follow`
+ * is the opt-in that blocks. A missing compose file means the slot was never brought up.
+ */
+export interface LogsOptions {
+  service?: string | undefined;
+  tail?: number | undefined;
+  follow?: boolean | undefined;
+}
+
+export async function logs(
+  context: CommandContext,
+  slot: number,
+  options: LogsOptions = {},
+): Promise<void> {
+  assertSlot(context.config, slot);
+  const slotPaths = paths(context.config, slot, null);
+  if (!existsSync(slotPaths.composeFile)) throw neverBroughtUp(slot);
+  if (options.tail !== undefined && (!Number.isInteger(options.tail) || options.tail < 0)) {
+    throw new SlotsError("--tail needs a whole number", "usage");
+  }
+  await ensurePrerequisites();
+  await stream(
+    ...compose(
+      slotPaths.project,
+      [slotPaths.composeFile],
+      [
+        "logs",
+        "--tail",
+        String(options.tail ?? 100),
+        ...(options.follow ? ["--follow"] : []),
+        ...(options.service === undefined ? [] : [options.service]),
+      ],
+      context.config,
+    ),
+    { cwd: slotPaths.root },
+  );
+}
+
+/** Builds the `compose exec` arguments; factored out so the TTY rule is unit-tested. */
+export function execArgs(service: string, cmd: string[], stdinIsTTY: boolean): string[] {
+  return ["exec", ...(stdinIsTTY ? [] : ["-T"]), service, ...cmd];
+}
+
+/**
+ * Runs `cmd` inside `service` of the slot. With no terminal on stdin (an agent, a pipe)
+ * compose gets `-T`; with a terminal the session is fully interactive.
+ */
+export async function exec(
+  context: CommandContext,
+  slot: number,
+  service: string,
+  cmd: string[],
+): Promise<void> {
+  assertSlot(context.config, slot);
+  if (cmd.length === 0) throw new SlotsError("'exec' needs a command after the service", "usage");
+  const slotPaths = paths(context.config, slot, null);
+  if (!existsSync(slotPaths.composeFile)) throw neverBroughtUp(slot);
+  await ensurePrerequisites();
+  const tty = process.stdin.isTTY === true;
+  const args = compose(
+    slotPaths.project,
+    [slotPaths.composeFile],
+    execArgs(service, cmd, tty),
+    context.config,
+  );
+  if (tty) {
+    await interactive(...args, { cwd: slotPaths.root });
+  } else {
+    await stream(...args, { cwd: slotPaths.root });
+  }
+}
+
+/** The config and slot a command targets: explicit number, alias, or the folder's slot. */
+export interface SlotTarget {
+  config: Config;
+  slot: number;
+  alias?: string | undefined;
+}
+
+/**
+ * Resolves `<slot | alias>` (or no argument, from the folder) to a slot and its config.
+ *
+ * Config lookup order: `--config`, `./slots.yaml` when it exists, then the registry entry
+ * for `cwd` — so any command works inside a clone or worktree without flags even when the
+ * project uses a custom slotsDir. With `allowNew` (`up`), an unknown alias or a folder
+ * outside every slot picks the lowest free slot instead of failing.
+ */
+export async function resolveTarget(options: {
+  arg?: string | undefined;
+  configFile?: string | undefined;
+  cwd: string;
+  home?: string | undefined;
+  allowNew?: boolean | undefined;
+  newAlias?: string | undefined;
+}): Promise<SlotTarget> {
+  const { arg, cwd } = options;
+  const home = options.home ?? homedir();
+  let configFile = options.configFile;
+  let registered = null;
+  if (configFile === undefined) {
+    if (existsSync(path.join(cwd, "slots.yaml"))) {
+      configFile = path.join(cwd, "slots.yaml");
+    } else {
+      registered = await lookupFolder(cwd, home);
+      configFile = registered?.configFile;
+    }
+  }
+  const config = loadConfig(configFile ?? "slots.yaml");
+
+  if (arg !== undefined) {
+    if (isSlotNumber(arg)) return { config, slot: Number(arg) };
+    const alias = assertAlias(arg);
+    const known = slotForAlias(config, alias);
+    if (known !== undefined) return { config, slot: known, alias };
+    if (!options.allowNew) {
+      throw new SlotsError(`unknown alias '${alias}'`, "usage");
+    }
+    return { config, slot: lowestFreeSlot(config), alias };
+  }
+
+  if (registered) {
+    return {
+      config,
+      slot: registered.slot,
+      ...(registered.alias === undefined ? {} : { alias: registered.alias }),
+    };
+  }
+  try {
+    const found = findSlotFromFolder(cwd, config.slotsDir, config.name);
+    const alias = readState(found.root, found.slot)?.alias;
+    return { config, slot: found.slot, ...(alias === undefined ? {} : { alias }) };
+  } catch (error) {
+    if (!options.allowNew) throw error;
+    if (options.newAlias === undefined) {
+      throw new SlotsError(
+        `'up' needs a slot number, a task name, or --branch (inside a slot folder it finds the slot itself)`,
+        "usage",
+      );
+    }
+    return { config, slot: lowestFreeSlot(config), alias: assertAlias(options.newAlias) };
   }
 }

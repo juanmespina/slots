@@ -53,24 +53,27 @@ afterEach(() => {
 });
 
 describe("slot argument", () => {
-  it.each(["abc", "1.5", "1e1", "0x1", "01x"])("rejects '%s' as a slot number", async (slot) => {
-    const result = await run("down", slot);
+  it.each(["abc", "1.5", "1e1", "0x1", "01x"])(
+    "treats the non-numeric '%s' as an alias and reports it unknown",
+    async (slot) => {
+      const result = await run("down", slot);
 
-    expect(result.code).toBe(1);
-    expect(result.stderr).toContain(`'${slot}' is not a slot number`);
-  });
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(`unknown alias '${slot}'`);
+    },
+  );
 
-  it("asks for a slot number when it is missing", async () => {
+  it("asks for a slot when none can be found from the folder", async () => {
     const result = await run("down");
 
-    expect(result.code).toBe(1);
-    expect(result.stderr).toContain("'down' needs a slot number");
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("not part of a slot");
   });
 
   it("rejects a whole number outside 1..maxSlots", async () => {
     const result = await run("down", "7");
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(2);
     expect(result.stderr).toContain("between 1 and 3");
   });
 });
@@ -79,7 +82,7 @@ describe("other arguments", () => {
   it("asks for --branch on up when a repo is cloned", async () => {
     const result = await run("up", "1");
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(2);
     expect(result.stderr).toContain("'up' needs --branch <name> to clone: api");
   });
 
@@ -106,14 +109,14 @@ describe("other arguments", () => {
   it("rejects an unknown command", async () => {
     const result = await run("frobnicate", "1");
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(2);
     expect(result.stderr).toContain("unknown command 'frobnicate'");
   });
 
   it.each(["ssh"])("rejects the removed command '%s'", async (command) => {
     const result = await run(command, "1");
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(2);
     expect(result.stderr).toContain(`unknown command '${command}'`);
   });
 
@@ -127,7 +130,7 @@ describe("other arguments", () => {
   it("rejects extra positional arguments", async () => {
     const result = await run("down", "1", "2");
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(2);
     expect(result.stderr).toContain("unexpected argument '2'");
   });
 });
@@ -136,24 +139,24 @@ describe("init arguments", () => {
   it("rejects options it does not take", async () => {
     const result = await run("init", "--branch", "x");
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(2);
     expect(result.stderr).toContain("'init' does not take --branch");
   });
 
   it.each([["ls"], ["up", "1"]])("rejects --compose on '%s'", async (...args: string[]) => {
     const result = await run(...args, "--compose", "x.yml");
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(2);
     expect(result.stderr).toContain(`'${args[0]}' does not take --compose`);
   });
 
   it("rejects positional arguments", async () => {
     const one = await run("init", "1");
-    expect(one.code).toBe(1);
+    expect(one.code).toBe(2);
     expect(one.stderr).toContain("unexpected argument '1'");
 
     const two = await run("init", "a", "b");
-    expect(two.code).toBe(1);
+    expect(two.code).toBe(2);
     expect(two.stderr).toContain("unexpected argument 'b'");
   });
 
