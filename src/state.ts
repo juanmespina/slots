@@ -19,6 +19,8 @@ const repoStateSchema = z.union([
 const stateSchema = z.strictObject({
   repos: z.record(z.string(), repoStateSchema),
   config: z.string().min(1).optional(),
+  // the task name `slots up <task>` gave this slot; also written into the registry
+  alias: z.string().min(1).optional(),
 });
 export type SlotState = z.infer<typeof stateSchema>;
 
@@ -72,7 +74,7 @@ export const templateContext = (
 
 export function assertSlot(config: Config, slot: number): void {
   if (!Number.isInteger(slot) || slot < 1 || slot > config.maxSlots) {
-    throw new SlotsError(`slot must be a whole number between 1 and ${config.maxSlots}`);
+    throw new SlotsError(`slot must be a whole number between 1 and ${config.maxSlots}`, "usage");
   }
 }
 

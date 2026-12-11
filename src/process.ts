@@ -44,6 +44,14 @@ export function capture(
 
 const STREAM_TAIL = 15;
 
+// where child stdout is forwarded; --json moves it to stderr so stdout stays payload-only
+let streamedOut: NodeJS.WriteStream = process.stdout;
+
+/** Routes streamed and hook child stdout to stderr so `--json` output stays machine-readable. */
+export function divertStreamedOutput(divert = true): void {
+  streamedOut = divert ? process.stderr : process.stdout;
+}
+
 /**
  * Runs a command with its output forwarded to the terminal. Blank lines are dropped (Docker
  * Compose redraws progress by clearing lines, which reads as blank runs on a pipe), and the
@@ -66,7 +74,7 @@ export function stream(command: string, args: string[], options: RunOptions = {}
       }
     };
     child.stdout?.on("data", (chunk: Buffer) =>
-      forward(chunk.toString("utf8"), "out", (text) => process.stdout.write(text)),
+      forward(chunk.toString("utf8"), "out", (text) => streamedOut.write(text)),
     );
     child.stderr?.on("data", (chunk: Buffer) =>
       forward(chunk.toString("utf8"), "err", (text) => process.stderr.write(text)),
@@ -77,7 +85,7 @@ export function stream(command: string, args: string[], options: RunOptions = {}
         const line = pending[key];
         pending[key] = "";
         if (line.trim() === "") continue;
-        (key === "out" ? process.stdout : process.stderr).write(`${line}\n`);
+        (key === "out" ? streamedOut : process.stderr).write(`${line}\n`);
         tail.push(line);
         if (tail.length > STREAM_TAIL) tail.shift();
       }
@@ -88,10 +96,37 @@ export function stream(command: string, args: string[], options: RunOptions = {}
   });
 }
 
+/**
+ * Runs a command attached to the terminal: stdin, stdout and stderr pass straight through,
+ * so an interactive program (a shell inside `slots exec`) works like a direct call.
+ */
+export function interactive(
+  command: string,
+  args: string[],
+  options: RunOptions = {},
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { ...options, stdio: "inherit" });
+    child.on("error", (error) => reject(new ProcessError(command, null, error.message)));
+    child.on("close", (code) => {
+      if (code === 0) return resolve();
+      reject(new ProcessError(`${command} ${args.join(" ")}`, code, ""));
+    });
+  });
+}
+
 /** Runs a shell command line (used for user hooks). */
 export function shell(commandLine: string, options: RunOptions = {}): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(commandLine, { ...options, shell: true, stdio: "inherit" });
+    const diverted = streamedOut !== process.stdout;
+    const child = spawn(commandLine, {
+      ...options,
+      shell: true,
+      stdio: diverted ? ["inherit", "pipe", "inherit"] : "inherit",
+    });
+    if (diverted) {
+      child.stdout?.on("data", (chunk: Buffer) => streamedOut.write(chunk));
+    }
     child.on("error", (error) => reject(new ProcessError(commandLine, null, error.message)));
     child.on("close", (code) => {
       if (code === 0) return resolve();

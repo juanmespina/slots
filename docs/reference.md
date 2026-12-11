@@ -138,3 +138,25 @@ The resolved model comes from `docker compose config --format json`. `compose:` 
 - `volumes.copy` copies the contents of the main stack's named volumes into the slot's own volumes on `slots up`, so a database or upload store starts with the same data instead of an empty volume. A slot volume that already holds data is kept and a warning is printed. The copy is a plain file copy: seed while the source stack is stopped, or expect the database's crash recovery to run on first start. External volumes (`external: true`) are still refused, and databases outside the compose file stay shared unless `onUp`/`onDown` create and drop a copy.
 - The slot lock is a pid file, not an operating system lock: a process id reused by an unrelated program keeps a stale lock alive (delete the `.lock` file), and two commands that find the same stale lock at the same moment can both take it.
 - On Windows the generated `compose.json` cannot be restricted with a file mode; the permissions of your user profile apply.
+
+## Task aliases and folder detection
+
+Every command that takes a slot number also takes a task alias: `slots up fix-login` picks the lowest free slot under `maxSlots` and records `fix-login` in that slot's `slot.json` (`alias`). `slots up --branch feat/x` without a name derives the alias from the branch leaf (`feat/x` → `x`). An all-digit argument is always a slot number; alias characters are letters, digits, `.`, `_` and `-` (64 max). An unknown alias is a usage error; on `up` it creates a new slot.
+
+`up` also writes each slot root and worktree path into `~/.slots/registry.json` (`{configFile, project, slot, alias}` per folder). With no slot argument, `context`, `logs`, `exec`, `stop`, `start`, `push`, `down`, `focus` and `up` find the slot the current folder belongs to — through the registry first (which is why a custom `slotsDir` works), then by scanning `slotsDir` for slots the registry predates. `down` removes the entries; entries whose folder vanished are pruned on the next lookup. The registry is a cache over `slot.json`, updated under a `registry.lock/` mkdir lock and replaced atomically.
+
+## `slots logs` and `slots exec`
+
+`slots logs [slot|alias] [service] [--tail <n>] [--follow]` runs `compose logs` on the slot's project. `--tail` defaults to 100 and `--follow` is opt-in, so a plain call always returns — agents cannot hang on it.
+
+`slots exec [slot|alias] <service> -- <cmd...>` runs `compose exec`. When stdin is not a terminal (a pipe, an agent) it passes `-T` automatically; with a terminal the session is fully interactive. From inside a slot folder, `slots exec api -- ls` treats the first positional as the service when no alias matches it.
+
+## Machine contract (`--json`)
+
+`up`, `down`, `ls`, `context` and `doctor` take `--json`: the result object prints as the only stdout output and every diagnostic line goes to stderr. Failures print `{"ok":false,"code":"<code>","message":"<message>"}` on stdout. Exit codes: `0` ok, `1` general error, `2` usage or config error (bad arguments, unknown alias, missing `slots.yaml`), `3` the slot or registry is locked by a live process, `4` a safety check refused (uncommitted/unpushed work on `down`, busy host ports, or the resource floor on `up`).
+
+`ls --json` and `context --json` include the slot's `alias`, the `focused` flag, the Compose `project` name, the `composeFile` path, per-service `state` and `health`, resolved host ports, and (`ls`) live `memoryBytes` summed from `docker stats`.
+
+## Resource visibility
+
+`slots up` checks host resources before cloning: free disk on `slotsDir` (`fs.statfs`), the daemon's RAM (`docker info`), and the declared `memory`/`services.<name>.memory` limits. Only a hard impossibility blocks — free disk under `DISK_FLOOR_BYTES` (2 GiB) or a declared limit larger than the daemon's RAM — as a safety error that `--force` overrides. Low disk (under `DISK_WARN_BYTES`, 10 GiB) or RAM headroom under `MEM_HEADROOM_FRACTION` (20% free) warns but proceeds. `slots ls` shows live container RAM per slot (`docker stats --no-stream`), and `slots doctor` reports daemon memory headroom and free disk.

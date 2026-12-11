@@ -63,21 +63,25 @@ Runnable examples: [`examples/single-repo`](examples/single-repo) (one repo, API
 
 ## Commands
 
-| Command                                                                  | What it does                                                               |
-| ------------------------------------------------------------------------ | -------------------------------------------------------------------------- |
-| `slots init [--compose <file>] [--force]`                                | Inspect the compose setup and write a starting `slots.yaml`                |
-| `slots up <n> [--branch <b>] [--worktree <repo>=<path>]... [service...]` | Create or update slot `n`, then start it                                   |
-| `slots stop <n>`                                                         | Stop the containers; keep data and clones                                  |
-| `slots start <n>`                                                        | Start the stopped containers again                                         |
-| `slots down <n> [--force]`                                               | Remove containers, volumes and clones                                      |
-| `slots ls`                                                               | List slots with state, branches, folders and ports                         |
-| `slots context [n]`                                                      | Show folders, service addresses, logs command and repo commands for a slot |
-| `slots push <n>`                                                         | `git push -u origin <branch>` in every repo of the slot                    |
-| `slots watch <n>`                                                        | Run `docker compose watch` for the slot                                    |
-| `slots focus <n>` / `slots focus --off`                                  | Bind the slot's original ports on the host (fixed-port logins)             |
-| `slots doctor`                                                           | Check that the prerequisites are installed                                 |
+| Command                                   | What it does                                                     |
+| ----------------------------------------- | ---------------------------------------------------------------- |
+| `slots init [--compose <file>] [--force]` | Inspect the compose setup and write a starting `slots.yaml`      |
+| `slots up <n                              | task> [--branch <b>] [--worktree <repo>=<path>]... [service...]` | Create or update a slot, then start it; a task name picks the lowest free slot |
+| `slots stop <n                            | alias>`                                                          | Stop the containers; keep data and clones                                      |
+| `slots start <n                           | alias>`                                                          | Start the stopped containers again                                             |
+| `slots down <n                            | alias> [--force]`                                                | Remove containers, volumes and clones                                          |
+| `slots ls [--json]`                       | List slots with state, branches, folders, ports and live RAM     |
+| `slots context [n                         | alias] [--json]`                                                 | Show folders, service addresses, logs command and repo commands for a slot     |
+| `slots logs [n                            | alias] [service] [--tail <n>] [--follow]`                        | Print a slot's logs (one shot, `--tail 100` by default)                        |
+| `slots exec [n                            | alias] <service> -- <cmd...>`                                    | Run a command inside a service (auto `-T` without a terminal)                  |
+| `slots push <n                            | alias>`                                                          | `git push -u origin <branch>` in every repo of the slot                        |
+| `slots watch <n                           | alias>`                                                          | Run `docker compose watch` for the slot                                        |
+| `slots focus <n                           | alias>`/`slots focus --off`                                      | Bind the slot's original ports on the host (fixed-port logins)                 |
+| `slots doctor [--json]`                   | Check the prerequisites and RAM/disk headroom                    |
 
-All commands except `doctor` take `--config <file>` (default `./slots.yaml`; for `init` it is the file to write).
+All commands except `doctor` take `--config <file>` (default `./slots.yaml`; for `init` it is the file to write). Every slot argument also takes the alias `up <task>` recorded, and inside a slot clone or worktree the slot argument can be dropped entirely — the registry (`~/.slots/registry.json`) tells the command which slot the folder belongs to, even with a custom `slotsDir`.
+
+`--json` on `up`, `down`, `ls`, `context` and `doctor` prints clean JSON on stdout and diagnostics on stderr; failures print `{"ok":false,"code":"...","message":"..."}`. Exit codes: `0` ok, `1` general, `2` usage/config, `3` slot busy, `4` safety check refused.
 
 ## Configuration
 
@@ -134,7 +138,20 @@ Unknown keys are an error.
 
 ## Using a slot with a coding agent
 
-Add this line to the `AGENTS.md` or `CLAUDE.md` of each repo:
+`slots` ships an official [Agent Skills](https://agentskills.io) skill:
+
+```sh
+npx skills add juanmespina/slots
+```
+
+Claude Code, Codex, Cursor, OpenCode and Antigravity pick it up and follow the workflow:
+`slots up <task> --json` to claim a slot (the task name becomes its alias),
+`slots context --json` for exact URLs, `slots exec` for tests and migrations,
+`slots logs --tail 100` for output that never hangs, and `slots ls --json` for a
+verification receipt — with `down --force` off-limits unless you say so. See
+[docs/agents.md](docs/agents.md) for per-tool recipes, including Herdr worktrees.
+
+Without the skill, add this line to the `AGENTS.md` or `CLAUDE.md` of each repo:
 
 ```
 Run `slots context` to see how to run and test this checkout.
@@ -151,6 +168,7 @@ Run inside a slot folder, `slots context` finds the slot by itself.
 
 ## More documentation
 
+- [Agents](docs/agents.md): the skill, the agent loop, per-tool recipes
 - [Reference](docs/reference.md): worktree mode, hooks, health waits, env file warnings, locks, how the slot compose file is built, known limits
 - [Testing matrix](docs/testing.md): what the tests cover
 - [Decision log](docs/decision-log.md)

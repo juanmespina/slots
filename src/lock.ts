@@ -120,6 +120,7 @@ export async function withLockFile<T>(
       if (owner !== null && isProcessAlive(owner)) {
         throw new SlotsError(
           `${what} is busy: another slots command (pid ${owner}) is running on it`,
+          "busy",
         );
       }
       await rm(file, { force: true });
@@ -142,11 +143,11 @@ export async function withSlotLock<T>(
 }
 
 // The slot number is checked here because the lock file name is built from it.
-export function locked<Rest extends unknown[]>(
-  command: (context: CommandContext, slot: number, ...rest: Rest) => Promise<void>,
-): (context: CommandContext, slot: number, ...rest: Rest) => Promise<void> {
+export function locked<Rest extends unknown[], Result = void>(
+  command: (context: CommandContext, slot: number, ...rest: Rest) => Promise<Result>,
+): (context: CommandContext, slot: number, ...rest: Rest) => Promise<Result> {
   return async (context, slot, ...rest) => {
     assertSlot(context.config, slot);
-    await withSlotLock(context.config, slot, () => command(context, slot, ...rest));
+    return withSlotLock(context.config, slot, () => command(context, slot, ...rest));
   };
 }
