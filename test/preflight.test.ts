@@ -11,7 +11,17 @@ vi.mock("../src/process.ts", async (importOriginal) => {
   };
 });
 
-const { checkPrerequisites, doctor, ensurePrerequisites } = await import("../src/preflight.ts");
+const {
+  checkPrerequisites,
+  doctor,
+  ensurePrerequisites,
+  evaluateResources,
+  formatBytes,
+  parseDockerSize,
+  parseMemoryBytes,
+  DISK_FLOOR_BYTES,
+  DISK_WARN_BYTES,
+} = await import("../src/preflight.ts");
 
 const okDocker = async (command: string, args: string[]) => {
   if (command === "git") return "git version 2.47.0\n";
@@ -125,11 +135,90 @@ describe("doctor", () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     behavior.mockImplementation(okDocker);
     await expect(doctor()).resolves.toBe(true);
-    expect(log).toHaveBeenCalledTimes(4);
+    // the four check lines, plus optional memory/disk info lines when the probes answer
+    expect(log.mock.calls.slice(0, 4).map(([line]) => String(line))).toEqual([
+      expect.stringContaining("ok"),
+      expect.stringContaining("ok"),
+      expect.stringContaining("ok"),
+      expect.stringContaining("ok"),
+    ]);
 
     behavior.mockImplementation(failing("connection refused"));
     await expect(doctor()).resolves.toBe(false);
     expect(log.mock.calls.some(([line]) => String(line).startsWith("FAIL"))).toBe(true);
     log.mockRestore();
+  });
+});
+
+describe("parseMemoryBytes", () => {
+  it("reads docker-style sizes as binary bytes", () => {
+    expect(parseMemoryBytes("512m")).toBe(512 * 1024 ** 2);
+    expect(parseMemoryBytes("2g")).toBe(2 * 1024 ** 3);
+    expect(parseMemoryBytes("1024")).toBe(1024);
+    expect(parseMemoryBytes("1.5G")).toBe(Math.round(1.5 * 1024 ** 3));
+  });
+
+  it("returns null for input the config schema would have rejected anyway", () => {
+    expect(parseMemoryBytes("lots")).toBeNull();
+  });
+});
+
+describe("parseDockerSize", () => {
+  it("reads the value half of a docker stats MemUsage", () => {
+    expect(parseDockerSize("12.5MiB")).toBe(Math.round(12.5 * 1024 ** 2));
+    expect(parseDockerSize("1.9GiB")).toBe(Math.round(1.9 * 1024 ** 3));
+    expect(parseDockerSize("800kB")).toBe(800_000);
+    expect(parseDockerSize("0B")).toBe(0);
+    expect(parseDockerSize("n/a")).toBeNull();
+  });
+});
+
+describe("formatBytes", () => {
+  it("picks a readable unit", () => {
+    expect(formatBytes(2 * 1024 ** 3)).toBe("2.0 GiB");
+    expect(formatBytes(512 * 1024 ** 2)).toBe("512.0 MiB");
+    expect(formatBytes(100)).toBe("100 B");
+  });
+});
+
+describe("evaluateResources", () => {
+  const plenty = {
+    daemonMemBytes: 16 * 1024 ** 3,
+    liveUsedBytes: 4 * 1024 ** 3,
+    freeDiskBytes: 100 * 1024 ** 3,
+  };
+
+  it("is quiet when everything fits", () => {
+    expect(evaluateResources(plenty)).toEqual({ blockers: [], warnings: [] });
+  });
+
+  it("blocks only below the disk floor", () => {
+    expect(evaluateResources({ ...plenty, freeDiskBytes: DISK_FLOOR_BYTES - 1 }).blockers).toEqual([
+      expect.stringContaining("floor"),
+    ]);
+    expect(evaluateResources({ ...plenty, freeDiskBytes: DISK_WARN_BYTES - 1 }).blockers).toEqual(
+      [],
+    );
+    expect(evaluateResources({ ...plenty, freeDiskBytes: DISK_WARN_BYTES - 1 }).warnings).toEqual([
+      expect.stringContaining("free disk is low"),
+    ]);
+  });
+
+  it("blocks a declared memory limit larger than the daemon's RAM", () => {
+    const verdict = evaluateResources({ ...plenty, declaredLimitBytes: 20 * 1024 ** 3 });
+    expect(verdict.blockers).toEqual([expect.stringContaining("exceeds the daemon's RAM")]);
+    expect(evaluateResources({ ...plenty, declaredLimitBytes: 8 * 1024 ** 3 }).blockers).toEqual(
+      [],
+    );
+  });
+
+  it("warns when the free daemon RAM is tight", () => {
+    const verdict = evaluateResources({ ...plenty, liveUsedBytes: 15 * 1024 ** 3 });
+    expect(verdict.warnings).toEqual([expect.stringContaining("headroom is tight")]);
+    expect(verdict.blockers).toEqual([]);
+  });
+
+  it("skips checks whose probe did not answer", () => {
+    expect(evaluateResources({})).toEqual({ blockers: [], warnings: [] });
   });
 });
