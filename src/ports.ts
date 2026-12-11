@@ -58,6 +58,7 @@ export async function assertPortsFree(
   if (problems.length > 0) {
     throw new SlotsError(
       `host ports are not available (EADDRINUSE: another program uses it; EACCES: reserved by the system):\n  ${problems.join("\n  ")}\nStop that program, or change portStep in slots.yaml`,
+      "safety",
     );
   }
 }
