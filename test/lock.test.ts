@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { procStatStartTime, processStartTime } from "../src/lock.ts";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { procStatStartTime, processStartTime, withPidLockFile } from "../src/lock.ts";
 
 // fields 3..21 (19 items), then starttime at index 19; fields after it do not matter
 const statLine = (starttime: string, comm = "node") =>
@@ -43,5 +48,91 @@ describe("processStartTime", () => {
 
   it("returns null for a pid no process has", async () => {
     expect(await processStartTime(999_999_99)).toBeNull();
+  });
+});
+
+describe("withPidLockFile", () => {
+  let dir: string;
+  const file = () => path.join(dir, "x.lock");
+  const busy = (owner: number) => `busy, held by ${owner}`;
+
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), "slots-lock-"));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // wait until the holder's link() has published the lock file
+  async function waitForLock(): Promise<void> {
+    for (const deadline = Date.now() + 5_000; ;) {
+      if (existsSync(file()) && readFileSync(file(), "utf8") === String(process.pid)) return;
+      if (Date.now() >= deadline) throw new Error("lock file did not appear");
+      await sleep(10);
+    }
+  }
+
+  it("reports busy while another command holds the lock, then releases it", async () => {
+    let release!: () => void;
+    const holding = withPidLockFile(
+      file(),
+      busy,
+      () => new Promise<void>((resolve) => (release = resolve)),
+    );
+    await waitForLock();
+
+    await expect(withPidLockFile(file(), busy, async () => "never ran")).rejects.toThrow(
+      `busy, held by ${process.pid}`,
+    );
+    // the busy contender left the lock alone
+    expect(readFileSync(file(), "utf8")).toBe(String(process.pid));
+
+    release();
+    await holding;
+    expect(existsSync(file())).toBe(false);
+  });
+
+  it("takes over a lock whose recorded owner no longer exists", async () => {
+    const dead = Number(
+      execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" }).trim(),
+    );
+    writeFileSync(file(), String(dead));
+
+    await expect(withPidLockFile(file(), busy, async () => "ran")).resolves.toBe("ran");
+    expect(existsSync(file())).toBe(false);
+  });
+
+  it("takes over a lock file that holds no process id", async () => {
+    writeFileSync(file(), "not a pid");
+
+    await expect(withPidLockFile(file(), busy, async () => "ran")).resolves.toBe("ran");
+    expect(existsSync(file())).toBe(false);
+  });
+
+  it("does not remove the lock when another owner replaced it during the command", async () => {
+    // simulates the displaced-owner race: a foreign process takes the lock while this
+    // command still runs — the finally must not delete a lock it does not own
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 5000)"], {
+      stdio: "ignore",
+    });
+    try {
+      await withPidLockFile(file(), busy, async () => {
+        rmSync(file(), { force: true });
+        writeFileSync(file(), String(child.pid));
+      });
+      expect(readFileSync(file(), "utf8")).toBe(String(child.pid));
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  it("releases the lock when the command throws", async () => {
+    await expect(
+      withPidLockFile(file(), busy, async () => {
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    expect(existsSync(file())).toBe(false);
   });
 });

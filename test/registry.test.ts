@@ -1,6 +1,17 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   containsPath,
@@ -125,6 +136,102 @@ describe("unregisterSlot", () => {
 
     expect(await lookupFolder(two, home)).toBeNull();
     expect(await lookupFolder(three, home)).toMatchObject({ slot: 3 });
+  });
+});
+
+describe("the registry lock", () => {
+  const lockFile = () => path.join(home, ".slots", "registry.lock");
+  const entry = { configFile: "/x/slots.yaml", project: "shop", slot: 2 };
+
+  it("serializes concurrent writers without corrupting the registry", async () => {
+    // each contender registers a different folder; losers report "busy", winners land
+    // in a registry file that stays valid JSON either way
+    const dirs = ["a", "b", "c"].map((name) => {
+      const dir = slotDir(name);
+      mkdirSync(dir, { recursive: true });
+      return dir;
+    });
+    const results = await Promise.allSettled(
+      dirs.map((dir) => registerFolders(entry, [dir], home)),
+    );
+    for (const result of results) {
+      if (result.status === "rejected") {
+        expect(result.reason).toMatchObject({ code: "busy" });
+        expect(String(result.reason)).toContain("the slots registry is busy");
+      }
+    }
+    const registry = await registeredFolders(home);
+    for (const dir of dirs) {
+      if (registry.has(realpathSync.native(dir))) {
+        expect(registry.get(realpathSync.native(dir))).toEqual([entry]);
+      }
+    }
+    expect(existsSync(lockFile())).toBe(false);
+  });
+
+  it("takes over a lock whose recorded owner no longer exists", async () => {
+    const dead = Number(
+      execFileSync(process.execPath, ["-p", "process.pid"], { encoding: "utf8" }).trim(),
+    );
+    mkdirSync(path.dirname(lockFile()), { recursive: true });
+    writeFileSync(lockFile(), String(dead));
+    const dir = slotDir("2");
+    mkdirSync(dir, { recursive: true });
+
+    await registerFolders(entry, [dir], home);
+
+    expect(await lookupFolder(dir, home)).toMatchObject({ project: "shop" });
+    expect(existsSync(lockFile())).toBe(false);
+  });
+
+  it("fails busy while a live process holds the lock, and never removes that lock", async () => {
+    // a real foreign process: its pid must not equal this test's pid
+    mkdirSync(path.dirname(lockFile()), { recursive: true });
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        `require("node:fs").writeFileSync(${JSON.stringify(lockFile())}, String(process.pid)); setInterval(() => {}, 30000)`,
+      ],
+      { stdio: "ignore" },
+    );
+    try {
+      for (const deadline = Date.now() + 5_000; !existsSync(lockFile());) {
+        if (Date.now() >= deadline) throw new Error("child did not take the lock");
+        await sleep(20);
+      }
+      const dir = slotDir("2");
+      mkdirSync(dir, { recursive: true });
+
+      await expect(registerFolders(entry, [dir], home)).rejects.toThrow(
+        `the slots registry is busy: another slots command (pid ${child.pid}) is updating it`,
+      );
+      // a non-owner leaves the active lock file untouched
+      expect(readFileSync(lockFile(), "utf8")).toBe(String(child.pid));
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  it("retires a leftover lock directory from before the file lock", async () => {
+    mkdirSync(lockFile(), { recursive: true });
+    writeFileSync(path.join(lockFile(), "pid"), "not a pid");
+    const dir = slotDir("2");
+    mkdirSync(dir, { recursive: true });
+
+    await registerFolders(entry, [dir], home);
+
+    expect(await lookupFolder(dir, home)).toMatchObject({ project: "shop" });
+    // the directory was retired and the file lock released
+    expect(existsSync(lockFile())).toBe(false);
+  });
+
+  it("honors a leftover lock directory whose recorded owner still runs", async () => {
+    mkdirSync(lockFile(), { recursive: true });
+    writeFileSync(path.join(lockFile(), "pid"), String(process.pid));
+
+    await expect(registerFolders(entry, [slotDir("2")], home)).rejects.toThrow(/busy/);
+    expect(statSync(lockFile()).isDirectory()).toBe(true);
   });
 });
 
