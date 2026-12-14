@@ -1184,7 +1184,7 @@ describe("push", () => {
     expect(refs.trim().split("\n").sort()).toEqual(["api-work", "web-work"]);
   });
 
-  it("skips a repo on a detached HEAD with a warning", async () => {
+  it("pushes the valid repos, then rejects naming the repo on a detached HEAD", async () => {
     const bare = remote();
     const api = pushable("wta", "api-work", bare);
     const web = makeCheckout("wtw");
@@ -1192,7 +1192,9 @@ describe("push", () => {
     writeState({ api: { worktree: api }, web: { worktree: web } });
     const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      await push(context(), 1);
+      const check = push(context(), 1);
+      await expect(check).rejects.toThrow(SlotsError);
+      await expect(check).rejects.toThrow(/skipped 1 repo.*web.*detached HEAD/s);
       expect(warnings.mock.calls.flat().join(" ")).toContain("detached HEAD");
     } finally {
       warnings.mockRestore();

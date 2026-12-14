@@ -1333,6 +1333,9 @@ async function branchLabel(dir: string): Promise<string> {
 /**
  * Runs `git push -u origin <branch>` in every repo of the slot, clone or worktree: each
  * folder is a normal checkout, so pushing is a normal git push with the user's credentials.
+ * A repo that cannot be pushed (its folder is missing, or it sits on a detached HEAD) is
+ * skipped — but the command still pushes every other repo and then fails, so an exit
+ * status of 0 always means every repo of the slot was pushed.
  */
 export async function push(context: CommandContext, slot: number): Promise<void> {
   const { config } = context;
@@ -1341,19 +1344,27 @@ export async function push(context: CommandContext, slot: number): Promise<void>
   if (!existsSync(slotPaths.stateFile)) {
     throw new SlotsError(`slot ${slot} does not exist; run 'slots up ${slot}' first`);
   }
+  const skipped: string[] = [];
   for (const repo of config.repos) {
     const dir = repoDir(slotPaths.repoDirs, repo.name);
     if (!existsSync(dir)) {
+      skipped.push(`${repo.name}: ${dir} does not exist`);
       console.warn(`[${repo.name}] ${dir} does not exist; skipping`);
       continue;
     }
     const branch = await readHeadBranch(dir);
     if (branch === null) {
+      skipped.push(`${repo.name}: ${dir} is on a detached HEAD`);
       console.warn(`[${repo.name}] ${dir} is on a detached HEAD; check out a branch, skipping`);
       continue;
     }
     console.log(`[${repo.name}] pushing ${branch} (${dir})`);
     await stream("git", ["-c", "core.fsmonitor=false", "-C", dir, "push", "-u", "origin", branch]);
+  }
+  if (skipped.length > 0) {
+    throw new SlotsError(
+      `slot ${slot}: skipped ${skipped.length} repo(s):\n  ${skipped.join("\n  ")}`,
+    );
   }
 }
 
