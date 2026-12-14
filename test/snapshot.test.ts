@@ -452,4 +452,50 @@ describe("configuration and storage", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("skipping volume"));
     expect(readFileSync(path.join(snap, "1.tar"), "utf8")).toBe("archive");
   });
+  it("records restored Postgres services as seeded in slot.json", async () => {
+    const { config, snap, root } = stored();
+    writeFileSync(path.join(snap, "0.dump"), "dump");
+    const stateFile = path.join(root, "1", "slot.json");
+    writeFileSync(
+      stateFile,
+      JSON.stringify({ repos: { api: { branch: "b" } }, seededServices: ["old"] }),
+    );
+    vi.mocked(serviceStates).mockResolvedValue(new Map([["db", "running"]]));
+    vi.mocked(spawn).mockImplementation(() => {
+      const child = new EventEmitter() as unknown as ReturnType<typeof spawn>;
+      Object.assign(child, { stderr: new EventEmitter() });
+      process.nextTick(() => (child as unknown as EventEmitter).emit("close", 0));
+      return child;
+    });
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await expect(reset({ config }, 1, { services: ["db"] })).resolves.toMatchObject({
+      restored: ["db"],
+    });
+
+    const state = JSON.parse(readFileSync(stateFile, "utf8")) as {
+      seededServices?: string[];
+      repos: Record<string, unknown>;
+    };
+    expect(state.seededServices).toEqual(["old", "db"]);
+    expect(state.repos).toEqual({ api: { branch: "b" } });
+  });
+  it("does not fabricate a slot.json when none exists", async () => {
+    const { config, snap, root } = stored();
+    writeFileSync(path.join(snap, "0.dump"), "dump");
+    vi.mocked(serviceStates).mockResolvedValue(new Map([["db", "running"]]));
+    vi.mocked(spawn).mockImplementation(() => {
+      const child = new EventEmitter() as unknown as ReturnType<typeof spawn>;
+      Object.assign(child, { stderr: new EventEmitter() });
+      process.nextTick(() => (child as unknown as EventEmitter).emit("close", 0));
+      return child;
+    });
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await expect(reset({ config }, 1, { services: ["db"] })).resolves.toMatchObject({
+      restored: ["db"],
+    });
+
+    expect(existsSync(path.join(root, "1", "slot.json"))).toBe(false);
+  });
 });

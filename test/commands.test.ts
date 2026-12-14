@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createSocket } from "node:dgram";
 import {
   existsSync,
@@ -1048,6 +1049,106 @@ describe.skipIf(!dockerAvailable)("after an up that failed midway", () => {
     await down(ctx, 1, false);
     expect(existsSync(slotFolder())).toBe(false);
   });
+});
+
+describe.skipIf(!dockerAvailable)("snapshots.seedOnUp", () => {
+  const snapDir = () => path.join(dir, "slots", "unit", "snapshots", "default");
+  const stateFile = () => path.join(slotFolder(), "slot.json");
+
+  function writeSnapshot(dump: Buffer): void {
+    mkdirSync(snapDir(), { recursive: true });
+    writeFileSync(path.join(snapDir(), "0.dump"), dump);
+    writeFileSync(
+      path.join(snapDir(), "snapshot.json"),
+      JSON.stringify({
+        version: 1,
+        timestamp: new Date().toISOString(),
+        project: "unit",
+        entries: [
+          {
+            service: "db",
+            engine: "postgres",
+            image: "postgres:17-alpine",
+            format: "custom",
+            file: "0.dump",
+            sha256: createHash("sha256").update(dump).digest("hex"),
+          },
+        ],
+      }),
+    );
+  }
+
+  // A seed that fails after `compose up` created the container used to be invisible to
+  // the next `up` (which only seeded fresh containers), leaving the slot "up" with an
+  // empty database. The seed must be retried until slot.json records it.
+  it(
+    "retries a failed seed on the next up, then leaves the seeded database alone",
+    { timeout: 300_000 },
+    async () => {
+      writeFileSync(
+        path.join(dir, "docker-compose.yml"),
+        "services:\n  db:\n    image: postgres:17-alpine\n    environment:\n      POSTGRES_HOST_AUTH_METHOD: trust\n",
+      );
+      const api = makeCheckout("wta");
+      const web = makeCheckout("wtw");
+      const ctx = context("snapshots:\n  seedOnUp: true\n");
+      const worktrees = [`api=${api}`, `web=${web}`];
+      const logs: string[] = [];
+      vi.spyOn(console, "log").mockImplementation((line: string) => void logs.push(line));
+
+      try {
+        // a dump pg_restore cannot read: the seed fails after the container exists
+        writeSnapshot(Buffer.from("not a real dump"));
+        await expect(up(ctx, 1, { worktrees })).rejects.toThrow(/exit 1/);
+
+        const [dbContainer] = execFileSync(
+          "docker",
+          [
+            "ps",
+            "-aq",
+            "--filter",
+            "label=com.docker.compose.project=unit-slot1",
+            "--filter",
+            "label=com.docker.compose.service=db",
+          ],
+          { encoding: "utf8" },
+        )
+          .split("\n")
+          .filter(Boolean);
+        expect(dbContainer).toBeTruthy();
+
+        // a dump the restore accepts, captured from the slot's own database
+        writeSnapshot(
+          execFileSync("docker", [
+            "exec",
+            dbContainer as string,
+            "pg_dump",
+            "-Fc",
+            "-U",
+            "postgres",
+            "postgres",
+          ]),
+        );
+
+        logs.length = 0;
+        await up(ctx, 1, { worktrees });
+        expect(logs).toContain("Reset 'db' from snapshot 'default'");
+        let state = JSON.parse(readFileSync(stateFile(), "utf8")) as {
+          seededServices?: string[];
+        };
+        expect(state.seededServices).toEqual(["db"]);
+
+        // once slot.json records the seed, a re-up does not touch the database
+        logs.length = 0;
+        await up(ctx, 1, { worktrees });
+        expect(logs).not.toContain("Reset 'db' from snapshot 'default'");
+        state = JSON.parse(readFileSync(stateFile(), "utf8"));
+        expect(state.seededServices).toEqual(["db"]);
+      } finally {
+        await down(ctx, 1, true).catch(() => {});
+      }
+    },
+  );
 });
 
 describe("push", () => {
