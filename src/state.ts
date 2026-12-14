@@ -21,6 +21,10 @@ const stateSchema = z.strictObject({
   config: z.string().min(1).optional(),
   // the task name `slots up <task>` gave this slot; also written into the registry
   alias: z.string().min(1).optional(),
+  // Postgres services whose snapshot seed completed; a service absent here is
+  // (re)seeded on the next `up` with snapshots.seedOnUp, even when it already has a
+  // container — that is exactly the state a failed first seed leaves behind
+  seededServices: z.array(z.string().min(1)).optional(),
 });
 export type SlotState = z.infer<typeof stateSchema>;
 

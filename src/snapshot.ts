@@ -13,7 +13,14 @@ import { SlotsError } from "./errors.ts";
 import { locked, withLockFile } from "./lock.ts";
 import { capture, ProcessError, shell, shellQuote } from "./process.ts";
 import { assertNoSymlinks } from "./safefs.ts";
-import { assertSlot, paths, readState, templateContext, type CommandContext } from "./state.ts";
+import {
+  assertSlot,
+  paths,
+  readState,
+  templateContext,
+  writePrivateFile,
+  type CommandContext,
+} from "./state.ts";
 
 export function validateSnapshotName(name: string): string {
   if (
@@ -469,6 +476,23 @@ async function resetUnlocked(
       console.log(`Reset '${entry.service}' from snapshot '${name}'`);
     }
   });
+  // a service reset to the snapshot counts as seeded for seedOnUp, so a later `up`
+  // leaves it alone instead of undoing the restore; written before --hooks so a
+  // failing hook cannot unmark a restore that already happened
+  const state = readState(slotPaths.root, slot);
+  if (restored.length > 0 && state !== null) {
+    await writePrivateFile(
+      slotPaths.stateFile,
+      JSON.stringify(
+        {
+          ...state,
+          seededServices: [...new Set([...(state.seededServices ?? []), ...restored])],
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+  }
   if (options.hooks) {
     for (const hook of config.hooks.onUp)
       await shell(

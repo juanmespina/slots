@@ -399,6 +399,7 @@ async function upUnlocked(
   const wanted: SlotState = {
     config: config.file,
     ...(alias === undefined ? {} : { alias }),
+    ...(stored?.seededServices === undefined ? {} : { seededServices: stored.seededServices }),
     repos: Object.fromEntries(
       config.repos.map((repo) => {
         const worktree = worktrees.get(repo.name);
@@ -686,11 +687,16 @@ async function upUnlocked(
       throw error;
     }
 
+    // Seed every Postgres service in this up's scope that has not completed seeding —
+    // recorded in slot.json only after the restore succeeds — not only services whose
+    // container this up created: a failed first seed leaves the container behind, and
+    // skipping it would report the slot up with an empty or half-restored database.
     if (config.snapshots?.seedOnUp) {
-      const fresh = postgresServices(slotModel, config.snapshots).filter(
-        (service) => !slotStates.has(service) && (starting === null || starting.has(service)),
+      const seeded = new Set(wanted.seededServices ?? []);
+      const unseeded = postgresServices(slotModel, config.snapshots).filter(
+        (service) => !seeded.has(service) && (starting === null || starting.has(service)),
       );
-      if (fresh.length > 0) await seedFromSnapshot(context, slot, fresh);
+      if (unseeded.length > 0) await seedFromSnapshot(context, slot, unseeded);
     }
 
     for (const hook of config.hooks.onUp) {
