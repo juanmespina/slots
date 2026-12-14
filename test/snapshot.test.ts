@@ -480,7 +480,9 @@ describe("configuration and storage", () => {
     expect(state.seededServices).toEqual(["old", "db"]);
     expect(state.repos).toEqual({ api: { branch: "b" } });
   });
-  it("does not fabricate a slot.json when none exists", async () => {
+  it("writes a minimal seed record when slot.json is missing", async () => {
+    // without it the next up would treat the restored service as unseeded and drop
+    // and recreate a database that already holds post-restore work
     const { config, snap, root } = stored();
     writeFileSync(path.join(snap, "0.dump"), "dump");
     vi.mocked(serviceStates).mockResolvedValue(new Map([["db", "running"]]));
@@ -496,6 +498,11 @@ describe("configuration and storage", () => {
       restored: ["db"],
     });
 
-    expect(existsSync(path.join(root, "1", "slot.json"))).toBe(false);
+    const state = JSON.parse(readFileSync(path.join(root, "1", "slot.json"), "utf8")) as {
+      repos: Record<string, unknown>;
+      seededServices?: string[];
+    };
+    expect(state.repos).toEqual({});
+    expect(state.seededServices).toEqual(["db"]);
   });
 });
