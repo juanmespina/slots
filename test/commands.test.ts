@@ -1226,6 +1226,20 @@ describe("push", () => {
     expect(refs.trim()).toBe("api-work");
   });
 
+  it("reports a folder that is not a git clone as its own reason", async () => {
+    // a folder that exists but has no .git is neither missing nor detached: the
+    // error must name the real reason so whoever reads it fixes the right thing
+    const bare = remote();
+    const web = pushable("wtw", "web-work", bare);
+    const plain = path.join(dir, "plain");
+    mkdirSync(plain, { recursive: true });
+    writeState({ api: { worktree: plain }, web: { worktree: web } });
+
+    const check = push(context(), 1);
+    await expect(check).rejects.toThrow(/skipped 1 repo/);
+    await expect(check).rejects.toThrow(/api: .*is not a git clone/);
+  });
+
   it("lists every skipped repo in the error", async () => {
     const web = makeCheckout("wtw");
     execFileSync("git", ["checkout", "--detach", "HEAD"], { cwd: web });
