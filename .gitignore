@@ -3,5 +3,6 @@ dist
 *.log
 .trash
 .claude/
+.local/
 *.tgz
 SHA256SUMS
