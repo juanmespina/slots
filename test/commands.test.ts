@@ -1204,7 +1204,40 @@ describe("push", () => {
       ["--git-dir", bare, "for-each-ref", "--format=%(refname:short)", "refs/heads"],
       { encoding: "utf8" },
     );
+    // the valid repo was still pushed before the command failed
     expect(refs.trim()).toBe("api-work");
+  });
+
+  it("rejects when a repo folder is missing, and still pushes the rest", async () => {
+    const bare = remote();
+    const api = pushable("wta", "api-work", bare);
+    const gone = path.join(dir, "gone");
+    writeState({ api: { worktree: api }, web: { worktree: gone } });
+
+    const check = push(context(), 1);
+    await expect(check).rejects.toThrow(/skipped 1 repo.*web.*does not exist/s);
+    await expect(check).rejects.toThrow(gone);
+
+    const refs = execFileSync(
+      "git",
+      ["--git-dir", bare, "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+      { encoding: "utf8" },
+    );
+    expect(refs.trim()).toBe("api-work");
+  });
+
+  it("lists every skipped repo in the error", async () => {
+    const web = makeCheckout("wtw");
+    execFileSync("git", ["checkout", "--detach", "HEAD"], { cwd: web });
+    writeState({
+      api: { worktree: path.join(dir, "gone") },
+      web: { worktree: web },
+    });
+
+    const check = push(context(), 1);
+    await expect(check).rejects.toThrow(/skipped 2 repo/);
+    await expect(check).rejects.toThrow(/api: .*does not exist/);
+    await expect(check).rejects.toThrow(/web: .*detached HEAD/);
   });
 });
 
