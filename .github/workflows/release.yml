@@ -57,9 +57,14 @@ jobs:
       - name: Publish to npm
         env:
           TAG: ${{ github.ref_name }}
-          # empty when the secret is not set: npm then uses trusted publishing (OIDC)
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --provenance "./slots-${TAG#v}.tgz"
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          # without a token npm uses trusted publishing (OIDC); an exported but empty
+          # NODE_AUTH_TOKEN would shadow it, so the auth line is only written when set
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > "$HOME/.npmrc"
+          fi
+          npm publish --provenance "./slots-${TAG#v}.tgz"
       - name: Create the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -29,7 +29,7 @@ The job has `id-token: write`, so npm's OIDC trusted publishing works without an
 
 1. On npmjs.com create a granular access token for the `juanmespina` account scoped to `@juanmespina/slots` with Read and write permission, bypassing 2FA for automation.
 2. In the GitHub repository → Settings → Secrets and variables → Actions, add `NPM_TOKEN` with that value.
-3. The publish step exports it as `NODE_AUTH_TOKEN`, which npm picks up instead of OIDC. Keep publishing `--provenance` — it still works because `id-token: write` is granted.
+3. The publish step writes the token to `~/.npmrc` only when the secret is set, so an absent secret falls back to OIDC instead of shadowing it with an empty token. `--provenance` works either way because `id-token: write` is granted.
 
 ## Homebrew
 
