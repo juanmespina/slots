@@ -86,23 +86,22 @@ function lockOwner(file: string): number | null {
 }
 
 /**
- * Runs `command` while holding `<slotsDir>/<name>/<name>.lock`, which holds the pid of the
- * running command. The file lives next to the slot folder so `down` can delete the folder.
- * A lock whose process is gone (or whose content is unreadable) is replaced.
- * ponytail: two commands that find the same stale lock at the same moment can both take it,
- * and a pid reused by an unrelated process keeps a stale lock alive; the fix for both is OS
- * file locking, which Node does not have.
+ * Runs `command` while holding `file` as a pid lock. The pid is written to a temp file
+ * and linked into place atomically: the lock is never visible while still empty, so a
+ * concurrent command cannot mistake a just-created lock for a stale one and take it
+ * over mid-creation. A lock whose process is gone (or whose content is unreadable) is
+ * replaced.
+ * ponytail: two commands that find the same stale lock at the same moment can both take
+ * it, and a pid reused by an unrelated process keeps a stale lock alive; the fix for
+ * both is OS file locking, which Node does not have.
  */
-export async function withLockFile<T>(
-  config: Config,
-  name: string,
+export async function withPidLockFile<T>(
+  file: string,
+  busy: (owner: number) => string,
   command: () => Promise<T>,
-  what = `'${name}'`,
 ): Promise<T> {
-  const base = path.join(config.slotsDir, config.name);
-  const file = path.join(base, `${name}.lock`);
   const temp = `${file}.${process.pid}.tmp`;
-  await mkdir(base, { recursive: true });
+  await mkdir(path.dirname(file), { recursive: true });
   for (;;) {
     try {
       // link() is atomic: the lock is never visible while still empty, so a concurrent
@@ -118,10 +117,7 @@ export async function withLockFile<T>(
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       const owner = lockOwner(file);
       if (owner !== null && isProcessAlive(owner)) {
-        throw new SlotsError(
-          `${what} is busy: another slots command (pid ${owner}) is running on it`,
-          "busy",
-        );
+        throw new SlotsError(busy(owner), "busy");
       }
       await rm(file, { force: true });
     }
@@ -132,6 +128,24 @@ export async function withLockFile<T>(
     // only the owner removes the lock: a displaced process must not delete someone else's
     if (lockOwner(file) === process.pid) await rm(file, { force: true });
   }
+}
+
+/**
+ * Runs `command` while holding `<slotsDir>/<name>/<name>.lock`, which holds the pid of the
+ * running command. The file lives next to the slot folder so `down` can delete the folder.
+ */
+export async function withLockFile<T>(
+  config: Config,
+  name: string,
+  command: () => Promise<T>,
+  what = `'${name}'`,
+): Promise<T> {
+  const file = path.join(config.slotsDir, config.name, `${name}.lock`);
+  return withPidLockFile(
+    file,
+    (owner) => `${what} is busy: another slots command (pid ${owner}) is running on it`,
+    command,
+  );
 }
 
 export async function withSlotLock<T>(
