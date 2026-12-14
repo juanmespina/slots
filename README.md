@@ -63,25 +63,27 @@ Runnable examples: [`examples/single-repo`](examples/single-repo) (one repo, API
 
 ## Commands
 
-| Command                                   | What it does                                                     |
-| ----------------------------------------- | ---------------------------------------------------------------- |
-| `slots init [--compose <file>] [--force]` | Inspect the compose setup and write a starting `slots.yaml`      |
-| `slots up <n                              | task> [--branch <b>] [--worktree <repo>=<path>]... [service...]` | Create or update a slot, then start it; a task name picks the lowest free slot |
-| `slots stop <n                            | alias>`                                                          | Stop the containers; keep data and clones                                      |
-| `slots start <n                           | alias>`                                                          | Start the stopped containers again                                             |
-| `slots down <n                            | alias> [--force]`                                                | Remove containers, volumes and clones                                          |
-| `slots ls [--json]`                       | List slots with state, branches, folders, ports and live RAM     |
-| `slots context [n                         | alias] [--json]`                                                 | Show folders, service addresses, logs command and repo commands for a slot     |
-| `slots logs [n                            | alias] [service] [--tail <n>] [--follow]`                        | Print a slot's logs (one shot, `--tail 100` by default)                        |
-| `slots exec [n                            | alias] <service> -- <cmd...>`                                    | Run a command inside a service (auto `-T` without a terminal)                  |
-| `slots push <n                            | alias>`                                                          | `git push -u origin <branch>` in every repo of the slot                        |
-| `slots watch <n                           | alias>`                                                          | Run `docker compose watch` for the slot                                        |
-| `slots focus <n                           | alias>`/`slots focus --off`                                      | Bind the slot's original ports on the host (fixed-port logins)                 |
-| `slots doctor [--json]`                   | Check the prerequisites and RAM/disk headroom                    |
+| Command                                                                          | What it does                                                                   |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `slots init [--compose <file>] [--force]`                                        | Inspect the compose setup and write a starting `slots.yaml`                    |
+| `slots up <n \| task> [--branch <b>] [--worktree <repo>=<path>]... [service...]` | Create or update a slot, then start it; a task name picks the lowest free slot |
+| `slots stop <n \| alias>`                                                        | Stop the containers; keep data and clones                                      |
+| `slots start <n \| alias>`                                                       | Start the stopped containers again                                             |
+| `slots down <n \| alias> [--force]`                                              | Remove containers, volumes and clones                                          |
+| `slots ls [--json]`                                                              | List slots with state, branches, folders, ports and live RAM                   |
+| `slots context [n \| alias] [--json]`                                            | Show folders, service addresses, logs command and repo commands for a slot     |
+| `slots logs [n \| alias] [service] [--tail <n>] [--follow]`                      | Print a slot's logs (one shot, `--tail 100` by default)                        |
+| `slots exec [n \| alias] <service> -- <cmd...>`                                  | Run a command inside a service (auto `-T` without a terminal)                  |
+| `slots push <n \| alias>`                                                        | `git push -u origin <branch>` in every repo of the slot                        |
+| `slots watch <n \| alias>`                                                       | Run `docker compose watch` for the slot                                        |
+| `slots snapshot [name]` / `slots snapshot ls` / `slots snapshot rm <name>`       | Capture the main stack's databases and volumes, list and remove snapshots      |
+| `slots reset <n \| alias> [--snapshot <name>] [--hooks] [service...]`            | Restore a slot's databases from a snapshot                                     |
+| `slots focus <n \| alias>`/`slots focus --off`                                   | Bind the slot's original ports on the host (fixed-port logins)                 |
+| `slots doctor [--json]`                                                          | Check the prerequisites and RAM/disk headroom                                  |
 
 All commands except `doctor` take `--config <file>` (default `./slots.yaml`; for `init` it is the file to write). Every slot argument also takes the alias `up <task>` recorded, and inside a slot clone or worktree the slot argument can be dropped entirely — the registry (`~/.slots/registry.json`) tells the command which slot the folder belongs to, even with a custom `slotsDir`.
 
-`--json` on `up`, `down`, `ls`, `context` and `doctor` prints clean JSON on stdout and diagnostics on stderr; failures print `{"ok":false,"code":"...","message":"..."}`. Exit codes: `0` ok, `1` general, `2` usage/config, `3` slot busy, `4` safety check refused.
+`--json` on `up`, `down`, `ls`, `context`, `snapshot`, `reset` and `doctor` prints clean JSON on stdout and diagnostics on stderr; failures print `{"ok":false,"code":"...","message":"..."}`. Exit codes: `0` ok, `1` general, `2` usage/config, `3` slot busy, `4` safety check refused.
 
 ## Configuration
 
@@ -124,6 +126,11 @@ services:
 volumes:
   copy: [] # named volumes to seed from the main stack, or true for all
   from: # project to copy volumes from; default: the compose project name
+snapshots:
+  source: db # service to treat as Postgres when its image is not postgres:*
+  engine: postgres # required together with source; only postgres is supported
+  seedOnUp: false # `up` restores the `default` snapshot into each unseeded
+  # Postgres service container and skips volumes.copy
 ```
 
 Templates in `env.set` and hooks:
