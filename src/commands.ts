@@ -1352,6 +1352,11 @@ export async function push(context: CommandContext, slot: number): Promise<void>
       console.warn(`[${repo.name}] ${dir} does not exist; skipping`);
       continue;
     }
+    if (!existsSync(path.join(dir, ".git"))) {
+      skipped.push(`${repo.name}: ${dir} is not a git clone`);
+      console.warn(`[${repo.name}] ${dir} is not a git clone; skipping`);
+      continue;
+    }
     const branch = await readHeadBranch(dir);
     if (branch === null) {
       skipped.push(`${repo.name}: ${dir} is on a detached HEAD`);
