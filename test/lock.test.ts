@@ -1,5 +1,13 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -77,12 +85,12 @@ describe("withPidLockFile", () => {
     let release!: () => void;
     const holding = withPidLockFile(
       file(),
-      busy,
       () => new Promise<void>((resolve) => (release = resolve)),
+      busy,
     );
     await waitForLock();
 
-    await expect(withPidLockFile(file(), busy, async () => "never ran")).rejects.toThrow(
+    await expect(withPidLockFile(file(), async () => "never ran", busy)).rejects.toThrow(
       `busy, held by ${process.pid}`,
     );
     // the busy contender left the lock alone
@@ -99,15 +107,45 @@ describe("withPidLockFile", () => {
     );
     writeFileSync(file(), String(dead));
 
-    await expect(withPidLockFile(file(), busy, async () => "ran")).resolves.toBe("ran");
+    await expect(withPidLockFile(file(), async () => "ran", busy)).resolves.toBe("ran");
     expect(existsSync(file())).toBe(false);
   });
 
   it("takes over a lock file that holds no process id", async () => {
     writeFileSync(file(), "not a pid");
 
-    await expect(withPidLockFile(file(), busy, async () => "ran")).resolves.toBe("ran");
+    await expect(withPidLockFile(file(), async () => "ran", busy)).resolves.toBe("ran");
     expect(existsSync(file())).toBe(false);
+  });
+
+  it("retires a directory at the lock path as a stale ownerless lock", async () => {
+    // `registry.lock/` used to be a mkdir lock: a directory holds no pid for lockOwner,
+    // so it is retired inside the retry loop rather than failing with EISDIR
+    mkdirSync(file(), { recursive: true });
+    writeFileSync(path.join(file(), "pid"), String(process.pid));
+
+    await expect(withPidLockFile(file(), async () => "ran", busy)).resolves.toBe("ran");
+    expect(existsSync(file())).toBe(false);
+  });
+
+  it("leaves no temp files behind after busy contention and takeover", async () => {
+    const leftovers = () => readdirSync(dir).filter((name) => name.includes(".tmp"));
+
+    writeFileSync(file(), "not a pid");
+    await withPidLockFile(file(), async () => "ran", busy);
+    expect(leftovers()).toEqual([]);
+
+    let release!: () => void;
+    const holding = withPidLockFile(
+      file(),
+      () => new Promise<void>((resolve) => (release = resolve)),
+      busy,
+    );
+    await waitForLock();
+    await expect(withPidLockFile(file(), async () => "never ran", busy)).rejects.toThrow(/busy/);
+    release();
+    await holding;
+    expect(leftovers()).toEqual([]);
   });
 
   it("does not remove the lock when another owner replaced it during the command", async () => {
@@ -117,10 +155,14 @@ describe("withPidLockFile", () => {
       stdio: "ignore",
     });
     try {
-      await withPidLockFile(file(), busy, async () => {
-        rmSync(file(), { force: true });
-        writeFileSync(file(), String(child.pid));
-      });
+      await withPidLockFile(
+        file(),
+        async () => {
+          rmSync(file(), { force: true });
+          writeFileSync(file(), String(child.pid));
+        },
+        busy,
+      );
       expect(readFileSync(file(), "utf8")).toBe(String(child.pid));
     } finally {
       child.kill("SIGKILL");
@@ -129,9 +171,13 @@ describe("withPidLockFile", () => {
 
   it("releases the lock when the command throws", async () => {
     await expect(
-      withPidLockFile(file(), busy, async () => {
-        throw new Error("boom");
-      }),
+      withPidLockFile(
+        file(),
+        async () => {
+          throw new Error("boom");
+        },
+        busy,
+      ),
     ).rejects.toThrow("boom");
     expect(existsSync(file())).toBe(false);
   });

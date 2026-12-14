@@ -9,13 +9,13 @@
 // slot locks use — and the file is replaced atomically with tmp+rename so a crash never
 // leaves a torn file.
 
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
+import { readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { SlotsError } from "./errors.ts";
-import { isProcessAlive, withPidLockFile } from "./lock.ts";
+import { withPidLockFile } from "./lock.ts";
 
 const entrySchema = z.strictObject({
   configFile: z.string().min(1),
@@ -47,39 +47,14 @@ export function containsPath(parent: string, child: string): boolean {
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-// `registry.lock` was a directory holding a `pid` file before it became a file lock. The
-// pid of a leftover directory is read from the file inside it.
-function legacyDirOwner(dir: string): number | null {
-  try {
-    const pid = Number(readFileSync(path.join(dir, "pid"), "utf8").trim());
-    return Number.isInteger(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
-}
-
 async function withRegistryLock<T>(home: string, command: () => Promise<T>): Promise<T> {
-  const file = lockFile(home);
-  // a leftover lock directory from before the file lock is honored while its recorded
-  // owner runs, then retired so the file lock can take its place
-  const legacy = await stat(file).then(
-    (s) => s.isDirectory(),
-    () => false,
-  );
-  if (legacy) {
-    const owner = legacyDirOwner(file);
-    if (owner !== null && isProcessAlive(owner)) {
-      throw new SlotsError(
-        `the slots registry is busy: another slots command (pid ${owner}) is updating it`,
-        "busy",
-      );
-    }
-    await rm(file, { recursive: true, force: true });
-  }
+  // a directory at the lock path can only come from a pre-release build whose mkdir lock
+  // never shipped; it holds no pid the file lock can honor, so the helper retires it as
+  // a stale ownerless lock inside the atomic retry loop
   return withPidLockFile(
-    file,
-    (owner) => `the slots registry is busy: another slots command (pid ${owner}) is updating it`,
+    lockFile(home),
     command,
+    (owner) => `the slots registry is busy: another slots command (pid ${owner}) is updating it`,
   );
 }
 

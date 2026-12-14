@@ -95,12 +95,16 @@ function lockOwner(file: string): number | null {
  * it, and a pid reused by an unrelated process keeps a stale lock alive; the fix for
  * both is OS file locking, which Node does not have.
  */
+let lockTempSeq = 0;
+
 export async function withPidLockFile<T>(
   file: string,
-  busy: (owner: number) => string,
   command: () => Promise<T>,
+  busy: (owner: number) => string,
 ): Promise<T> {
-  const temp = `${file}.${process.pid}.tmp`;
+  // a counter suffix keeps concurrent contenders inside one process off each other's
+  // temp file: a holder's cleanup could otherwise unlink a contender's temp mid-link
+  const temp = `${file}.${process.pid}.${lockTempSeq++}.tmp`;
   await mkdir(path.dirname(file), { recursive: true });
   for (;;) {
     try {
@@ -119,7 +123,8 @@ export async function withPidLockFile<T>(
       if (owner !== null && isProcessAlive(owner)) {
         throw new SlotsError(busy(owner), "busy");
       }
-      await rm(file, { force: true });
+      // recursive so a stray directory at the lock path is retired as a stale lock too
+      await rm(file, { recursive: true, force: true });
     }
   }
   try {
@@ -143,8 +148,8 @@ export async function withLockFile<T>(
   const file = path.join(config.slotsDir, config.name, `${name}.lock`);
   return withPidLockFile(
     file,
-    (owner) => `${what} is busy: another slots command (pid ${owner}) is running on it`,
     command,
+    (owner) => `${what} is busy: another slots command (pid ${owner}) is running on it`,
   );
 }
 

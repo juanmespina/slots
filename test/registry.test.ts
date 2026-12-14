@@ -6,7 +6,6 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -213,9 +212,11 @@ describe("the registry lock", () => {
     }
   });
 
-  it("retires a leftover lock directory from before the file lock", async () => {
+  it("retires a leftover lock directory as a stale lock", async () => {
+    // the pre-release mkdir lock left directories; they hold no pid the file lock can
+    // honor, so one is retired inside the atomic retry loop, not migrated by hand
     mkdirSync(lockFile(), { recursive: true });
-    writeFileSync(path.join(lockFile(), "pid"), "not a pid");
+    writeFileSync(path.join(lockFile(), "pid"), String(process.pid));
     const dir = slotDir("2");
     mkdirSync(dir, { recursive: true });
 
@@ -224,14 +225,6 @@ describe("the registry lock", () => {
     expect(await lookupFolder(dir, home)).toMatchObject({ project: "shop" });
     // the directory was retired and the file lock released
     expect(existsSync(lockFile())).toBe(false);
-  });
-
-  it("honors a leftover lock directory whose recorded owner still runs", async () => {
-    mkdirSync(lockFile(), { recursive: true });
-    writeFileSync(path.join(lockFile(), "pid"), String(process.pid));
-
-    await expect(registerFolders(entry, [slotDir("2")], home)).rejects.toThrow(/busy/);
-    expect(statSync(lockFile()).isDirectory()).toBe(true);
   });
 });
 
