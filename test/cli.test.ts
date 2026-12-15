@@ -11,7 +11,7 @@ let dir: string;
 function runIn(
   cwd: string | undefined,
   ...args: string[]
-): Promise<{ code: number; stderr: string }> {
+): Promise<{ code: number; stderr: string; stdout: string }> {
   return new Promise((resolve) => {
     execFile(
       "node",
@@ -23,9 +23,22 @@ function runIn(
         "--config",
         path.join(dir, "slots.yaml"),
       ],
-      { cwd, encoding: "utf8" },
-      (error, _stdout, stderr) => {
-        resolve({ code: error ? (typeof error.code === "number" ? error.code : 1) : 0, stderr });
+      // an empty fake home keeps `remote`/`ls` from reading the real ~/.slots/remotes.json
+      {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: path.join(dir, "fake-home"),
+          USERPROFILE: path.join(dir, "fake-home"),
+        },
+      },
+      (error, stdout, stderr) => {
+        resolve({
+          code: error ? (typeof error.code === "number" ? error.code : 1) : 0,
+          stderr,
+          stdout,
+        });
       },
     );
   });
@@ -150,6 +163,60 @@ describe("push", () => {
     expect(result.stderr).toContain("does not exist; skipping");
     expect(result.stderr).toContain("skipped 1 repo");
     expect(result.stderr).toContain("api");
+  });
+});
+
+describe("remote arguments", () => {
+  it("rejects --remote on commands that do not take it", async () => {
+    const result = await run("push", "1", "--remote", "box");
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("'push' does not take --remote");
+  });
+
+  it("rejects an unknown remote name before any ssh call", async () => {
+    const result = await run("down", "1", "--remote", "ghost");
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("unknown remote 'ghost'");
+  });
+
+  it("doctor --remote rejects options beyond remote/json", async () => {
+    const bad = await run("doctor", "--remote", "x", "--tail", "3");
+    expect(bad.code).toBe(2);
+    expect(bad.stderr).toContain("'doctor' takes only --remote and --json");
+  });
+
+  it("'remote' needs a subcommand and 'remote add' needs all three arguments", async () => {
+    const bare = await run("remote");
+    expect(bare.code).toBe(2);
+    expect(bare.stderr).toContain("needs a subcommand");
+
+    const add = await run("remote", "add", "box", "host.only");
+    expect(add.code).toBe(2);
+    expect(add.stderr).toContain("needs <name> <ssh-host> <remote-path>");
+  });
+
+  it("'remote ls' reports an empty remote list instead of failing", async () => {
+    const result = await run("remote", "ls");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("No remotes configured");
+  });
+
+  it("'remote rm' on an unknown remote is a usage error", async () => {
+    const result = await run("remote", "rm", "ghost");
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("unknown remote 'ghost'");
+  });
+
+  it("'reconnect' with no recorded tunnels says so and exits 0", async () => {
+    const result = await run("reconnect");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("no remote slot tunnels recorded");
+  });
+
+  it("'reconnect' for an unmatched slot is a usage error", async () => {
+    const result = await run("reconnect", "nothere");
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("no remote slot tunnel matches");
   });
 });
 

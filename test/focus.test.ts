@@ -11,7 +11,9 @@ import {
   focus,
   focusForwards,
   focusOff,
+  focusRemote,
   focusedSlot,
+  focusedTarget,
   readFocusRecord,
   releaseFocus,
 } from "../src/focus.ts";
@@ -319,6 +321,65 @@ describe("focus", () => {
       socket.write("ping-through-focus");
     });
     expect(reply).toBe("ping-through-focus");
+  });
+});
+
+describe("focusRemote", () => {
+  // a "tunnel" here is just a local TCP server on the port the ssh forward would bind;
+  // the worker cannot tell the difference
+  const forwards = (base: number, target: number) => [
+    { service: "web", protocol: "tcp", hostIp: null, base, remotePort: 3100, target },
+  ];
+
+  it("forwards the canonical port to the tunnel's local port and records the remote", async () => {
+    const base = await freePort();
+    const tunnel = await freePort();
+    await httpOn(tunnel, "remote slot\n");
+
+    await focusRemote({ config }, "box", 3, forwards(base, tunnel));
+
+    expect(await fetchText(base)).toBe("remote slot\n");
+    expect(await focusedTarget(config)).toEqual({ slot: 3, remote: "box" });
+    // a remote focus must not pose as a local one in `slots ls`
+    expect(await focusedSlot(config)).toBeNull();
+    const record = await readFocusRecord(focusFile());
+    expect(record?.remote).toBe("box");
+  });
+
+  it("releaseFocus only releases a remote focus for the matching remote", async () => {
+    const base = await freePort();
+    const tunnel = await freePort();
+    await httpOn(tunnel, "remote slot\n");
+    await focusRemote({ config }, "box", 3, forwards(base, tunnel));
+
+    await releaseFocus(config, 3); // a local down must not kill the remote focus
+    expect(await fetchText(base)).toBe("remote slot\n");
+    await releaseFocus(config, 3, "otherbox"); // a different remote's down neither
+    expect(await fetchText(base)).toBe("remote slot\n");
+
+    await releaseFocus(config, 3, "box");
+    expect(await focusedTarget(config)).toBeNull();
+    await listen(base); // bindable again
+  });
+
+  it("switching between a local slot and a remote slot replaces the worker", async () => {
+    const base = await freePort();
+    const tunnel = await freePort();
+    writeSlotModel(1, { web: base });
+    await httpOn(base + 100, "local slot\n");
+    await httpOn(tunnel, "remote slot\n");
+
+    await focus({ config }, 1);
+    expect(await fetchText(base)).toBe("local slot\n");
+    expect(await focusedTarget(config)).toEqual({ slot: 1 });
+
+    await focusRemote({ config }, "box", 3, forwards(base, tunnel));
+    expect(await fetchText(base)).toBe("remote slot\n");
+    expect(await focusedTarget(config)).toEqual({ slot: 3, remote: "box" });
+  });
+
+  it("rejects a remote slot with no canonical port to focus", async () => {
+    await expect(focusRemote({ config }, "box", 3, [])).rejects.toThrow(/no canonical port/);
   });
 });
 
