@@ -56,6 +56,15 @@ const duration = z
   .regex(/^[1-9]\d*[smh]$/, "must look like 120s, 5m or 1h")
   .default("120s");
 
+// One entry of `remotes:` in slots.yaml or ~/.slots/remotes.json: `host` is anything
+// ssh understands (a hostname, user@host or an ~/.ssh/config alias), `path` the remote
+// project folder (leading ~ expands on the remote), `bin` the slots binary there.
+export const remoteSpecSchema = z.strictObject({
+  host: z.string().min(1),
+  path: z.string().min(1),
+  bin: z.string().min(1).optional(),
+});
+
 const configSchema = z.strictObject({
   name: identifier,
   compose: fileOrFiles.optional(),
@@ -88,6 +97,8 @@ const configSchema = z.strictObject({
       }),
     )
     .prefault({}),
+  // named SSH remotes that run slots themselves; merged over ~/.slots/remotes.json
+  remotes: z.record(z.string(), remoteSpecSchema).prefault({}),
   snapshots: z
     .strictObject({
       source: z.string().min(1).optional(),
@@ -141,7 +152,10 @@ export interface Config {
   >;
   snapshots?: { source?: string | undefined; engine?: "postgres" | undefined; seedOnUp: boolean };
   volumes: { copy: string[] | true; from?: string };
+  remotes: Record<string, RemoteSpec>;
 }
+
+export type RemoteSpec = z.infer<typeof remoteSpecSchema>;
 
 export class ConfigError extends Error {
   override name = "ConfigError";
@@ -267,5 +281,6 @@ export function loadConfig(file: string, home: string = homedir()): Config {
       copy: data.volumes.copy,
       ...(data.volumes.from === undefined ? {} : { from: data.volumes.from }),
     },
+    remotes: data.remotes,
   };
 }
