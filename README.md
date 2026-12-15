@@ -79,11 +79,28 @@ Runnable examples: [`examples/single-repo`](examples/single-repo) (one repo, API
 | `slots snapshot [name]` / `slots snapshot ls` / `slots snapshot rm <name>`       | Capture the main stack's databases and volumes, list and remove snapshots      |
 | `slots reset <n \| alias> [--snapshot <name>] [--hooks] [service...]`            | Restore a slot's databases from a snapshot                                     |
 | `slots focus <n \| alias>`/`slots focus --off`                                   | Bind the slot's original ports on the host (fixed-port logins)                 |
+| `slots remote add/ls/rm/check`                                                   | Manage SSH remotes that run slots themselves (`~/.slots/remotes.json`)         |
+| `slots reconnect [n \| alias] [--remote <name>]`                                 | Reopen dead ssh tunnels to remote slots                                        |
 | `slots doctor [--json]`                                                          | Check the prerequisites and RAM/disk headroom                                  |
 
 All commands except `doctor` take `--config <file>` (default `./slots.yaml`; for `init` it is the file to write). Every slot argument also takes the alias `up <task>` recorded, and inside a slot clone or worktree the slot argument can be dropped entirely — the registry (`~/.slots/registry.json`) tells the command which slot the folder belongs to, even with a custom `slotsDir`.
 
-`--json` on `up`, `down`, `ls`, `context`, `snapshot`, `reset` and `doctor` prints clean JSON on stdout and diagnostics on stderr; failures print `{"ok":false,"code":"...","message":"..."}`. Exit codes: `0` ok, `1` general, `2` usage/config, `3` slot busy, `4` safety check refused.
+`up`, `ls`, `down`, `stop`, `start`, `context`, `logs`, `exec`, `reset`, `focus`, `reconnect` and `doctor` also take `--remote <name>` to run against a configured SSH remote. A slot/alias command without `--remote` still finds a remote slot through its recorded tunnel when nothing local matches, so `slots logs my-task` works wherever the slot lives.
+
+`--json` on `up`, `down`, `ls`, `context`, `snapshot`, `reset`, `remote`, `reconnect` and `doctor` prints clean JSON on stdout and diagnostics on stderr; failures print `{"ok":false,"code":"...","message":"..."}`. Exit codes: `0` ok, `1` general, `2` usage/config, `3` slot busy, `4` safety check refused.
+
+## Remote slots
+
+A remote is any machine `ssh user@host` reaches — a LAN box, a VM, a Tailscale node — that runs `slots` itself. Local `slots` drives remote `slots ... --json` over ssh and keeps one managed `ssh -N -L` tunnel per remote slot, forwarding its published ports to `localhost` (a busy local port remaps upward, never fails). No file sync, no `DOCKER_HOST=ssh://`: code, clones and volumes live on the remote.
+
+```sh
+slots remote add dev dev@192.168.1.20 ~/work/shop   # verifies ssh + remote slots, saves it
+slots up fix-login --branch feat/fix --remote dev   # slot runs on dev, ports tunneled to localhost
+slots ls                                          # local and remote slots, tunnel state included
+slots reconnect                                   # reopen dead tunnels after a sleep/drop
+```
+
+Remotes are stored in `~/.slots/remotes.json`; a `remotes:` map in `slots.yaml` declares project remotes and wins on a name clash. On a LAN or Tailscale this is zero-config: if `ssh user@host` works, `remote add` handles the rest (first-seen host keys are accepted, changed ones refused).
 
 ## Configuration
 
@@ -131,6 +148,9 @@ snapshots:
   engine: postgres # required together with source; only postgres is supported
   seedOnUp: false # `up` restores the `default` snapshot into each unseeded
   # Postgres service container and skips volumes.copy
+remotes: # project remotes; shadows ~/.slots/remotes.json on a name clash
+  dev: { host: dev@192.168.1.20, path: ~/work/shop } # ssh target + remote project folder
+  # bin: /path/to/slots  # only when the remote ssh PATH cannot find `slots`
 ```
 
 Templates in `env.set` and hooks:
