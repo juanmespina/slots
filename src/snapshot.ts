@@ -485,8 +485,8 @@ async function resetUnlocked(
     // would drop what was written between the failed up and the retry. Written before
     // --hooks so a failing hook cannot unmark a restore that already happened, and a
     // missing slot.json gets a minimal record for the same reason.
-    const state = readState(slotPaths.root, slot);
     if (restored.length > 0) {
+      const state = readState(slotPaths.root, slot);
       await writePrivateFile(
         slotPaths.stateFile,
         JSON.stringify(
