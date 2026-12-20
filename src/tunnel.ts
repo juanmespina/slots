@@ -193,6 +193,7 @@ export function sshTunnelArgs(
       "-L",
       `127.0.0.1:${mapping.localPort}:127.0.0.1:${mapping.remotePort}`,
     ]),
+    "--",
     host,
   ];
 }
@@ -222,18 +223,29 @@ function canConnect(port: number): Promise<boolean> {
   });
 }
 
+function spawnSlotsError(error: NodeJS.ErrnoException, remoteName: string): SlotsError {
+  if (error.code === "ENOENT") {
+    return new SlotsError("ssh is not on PATH — install an OpenSSH client");
+  }
+  return new SlotsError(`could not start an ssh tunnel to '${remoteName}': ${error.message}`);
+}
+
 // Resolves once every forwarded local port accepts a connection; an early ssh exit is
 // reported with its stderr (auth failure, bad host, refused forward).
 async function waitTunnelReady(
   child: ChildProcess,
   localPorts: number[],
   stderr: { text: string },
+  remoteName: string,
+  getSpawnError: () => NodeJS.ErrnoException | null,
 ): Promise<void> {
   let exited = false;
   child.once("exit", () => {
     exited = true;
   });
   for (const deadline = Date.now() + READY_TIMEOUT_MS; Date.now() < deadline;) {
+    const spawnError = getSpawnError();
+    if (spawnError !== null) throw spawnSlotsError(spawnError, remoteName);
     if (exited) {
       throw new SlotsError(
         `the ssh tunnel exited during setup: ${stderr.text.trim() || "ssh printed no error"}`,
@@ -294,11 +306,27 @@ export async function openTunnel(
   const args = sshTunnelArgs(remote.host, mappings);
   const stderr = { text: "" };
   const child = (options.spawnTunnel ?? defaultSpawn)(args);
+  let spawnError: NodeJS.ErrnoException | null = null;
+  let onSpawnError: ((error: NodeJS.ErrnoException) => void) | null = null;
+  child.once("error", (error: NodeJS.ErrnoException) => {
+    spawnError = error;
+    onSpawnError?.(error);
+  });
   child.stderr?.on("data", (chunk: Buffer) => {
     stderr.text = (stderr.text + chunk.toString("utf8")).slice(-4000);
   });
   const pid = child.pid;
   if (pid === undefined) {
+    const error =
+      spawnError ??
+      (await new Promise<NodeJS.ErrnoException | null>((resolve) => {
+        const timer = setTimeout(() => resolve(null), 200);
+        onSpawnError = (err) => {
+          clearTimeout(timer);
+          resolve(err);
+        };
+      }));
+    if (error !== null) throw spawnSlotsError(error, remote.name);
     throw new SlotsError(`could not start an ssh tunnel to '${remote.name}'`);
   }
   try {
@@ -306,6 +334,8 @@ export async function openTunnel(
       child,
       mappings.map((mapping) => mapping.localPort),
       stderr,
+      remote.name,
+      () => spawnError,
     );
   } catch (error) {
     child.kill("SIGKILL");
@@ -343,6 +373,17 @@ export async function openTunnel(
   return record;
 }
 
+// A killed tunnel can keep its local sockets bound for a moment (Windows frees them
+// lazily), so stopTunnel polls until every forwarded local port is bindable again.
+async function waitForFreePorts(ports: number[]): Promise<void> {
+  if (ports.length === 0) return;
+  for (const deadline = Date.now() + KILL_TIMEOUT_MS; Date.now() < deadline;) {
+    const held = await Promise.all(ports.map(async (port) => (await bindError(port)) !== null));
+    if (!held.some(Boolean)) return;
+    await sleep(40);
+  }
+}
+
 /**
  * Kills the tunnel recorded for `remote`/`slot`. Same rules as watch.pid/focus.json:
  * only a pid that is alive AND has the recorded start time is killed; a live pid that
@@ -366,7 +407,8 @@ export async function stopTunnel(
   if (started === record.started) {
     try {
       process.kill(record.pid, "SIGTERM");
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EPERM") return "unverified";
       // already gone
     }
     for (const deadline = Date.now() + KILL_TIMEOUT_MS; Date.now() < deadline;) {
@@ -376,10 +418,17 @@ export async function stopTunnel(
     if (isProcessAlive(record.pid)) {
       try {
         process.kill(record.pid, "SIGKILL");
-      } catch {
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EPERM") return "unverified";
         // already gone
       }
+      for (const deadline = Date.now() + KILL_TIMEOUT_MS; Date.now() < deadline;) {
+        if (!isProcessAlive(record.pid)) break;
+        await sleep(40);
+      }
     }
+    if (isProcessAlive(record.pid)) return "unverified";
+    await waitForFreePorts(record.mappings.map((mapping) => mapping.localPort));
   }
   await rm(file, { force: true });
   return "stopped";

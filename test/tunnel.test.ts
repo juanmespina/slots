@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { connect, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig, type Config } from "../src/config.ts";
 import { isProcessAlive, processStartTime } from "../src/lock.ts";
 import type { Remote } from "../src/remotes.ts";
@@ -207,6 +207,22 @@ describe("openTunnel", () => {
       openTunnel(config, { remote, slot: 1, ports: [], spawnTunnel: fakeSpawn(fakeScript) }),
     ).rejects.toThrow(/publishes no ports/);
   });
+
+  it("rejects cleanly when ssh is missing from PATH (ENOENT)", async () => {
+    const missingSpawn: SpawnTunnel = (args) =>
+      spawn("slots-nonexistent-ssh-binary-xyz", args, {
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+    await expect(
+      openTunnel(config, {
+        remote,
+        slot: 1,
+        ports: [{ service: "web", remotePort: await freePort() }],
+        spawnTunnel: missingSpawn,
+      }),
+    ).rejects.toThrow(/ssh is not on PATH/);
+    expect(await listTunnels(config)).toEqual([]);
+  });
 });
 
 describe("stopTunnel", () => {
@@ -215,7 +231,24 @@ describe("stopTunnel", () => {
     writeFileSync(tunnelFile(config, "box", 1), JSON.stringify(record));
   };
 
-  it("kills the verified process and removes the record", async () => {
+  it("kills the verified process, waits for local ports to be free, and removes the record", async () => {
+    const port = await freePort();
+    const record = await openTunnel(config, {
+      remote,
+      slot: 1,
+      ports: [{ service: "web", remotePort: port }],
+      spawnTunnel: fakeSpawn(fakeScript),
+    });
+
+    expect(await stopTunnel(config, "box", 1)).toBe("stopped");
+    expect(isProcessAlive(record.pid)).toBe(false);
+    expect(await readTunnelRecord(tunnelFile(config, "box", 1))).toBeNull();
+    // the local port is bindable immediately after stopTunnel returns
+    const localPort = record.mappings[0]?.localPort as number;
+    await listen(localPort);
+  });
+
+  it("keeps the record and returns unverified when process.kill fails with EPERM", async () => {
     const record = await openTunnel(config, {
       remote,
       slot: 1,
@@ -223,9 +256,22 @@ describe("stopTunnel", () => {
       spawnTunnel: fakeSpawn(fakeScript),
     });
 
-    expect(await stopTunnel(config, "box", 1)).toBe("stopped");
-    expect(isProcessAlive(record.pid)).toBe(false);
-    expect(await readTunnelRecord(tunnelFile(config, "box", 1))).toBeNull();
+    const realKill = process.kill.bind(process);
+    const spy = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (pid === record.pid && signal !== 0) {
+        const error = new Error("operation not permitted") as NodeJS.ErrnoException;
+        error.code = "EPERM";
+        throw error;
+      }
+      return realKill(pid, signal);
+    });
+    try {
+      expect(await stopTunnel(config, "box", 1)).toBe("unverified");
+      expect(isProcessAlive(record.pid)).toBe(true);
+      expect(await readTunnelRecord(tunnelFile(config, "box", 1))).not.toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("never kills a live pid whose start time does not match the record", async () => {
@@ -373,6 +419,6 @@ describe("sshTunnelArgs", () => {
         "127.0.0.1:5099:127.0.0.1:5053",
       ]),
     );
-    expect(args.at(-1)).toBe("box.lan");
+    expect(args.slice(-2)).toEqual(["--", "box.lan"]);
   });
 });
