@@ -8,21 +8,14 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 const cli = path.resolve(import.meta.dirname, "..", "src", "cli.ts");
 let dir: string;
 
-function runIn(
+function runRaw(
   cwd: string | undefined,
   ...args: string[]
 ): Promise<{ code: number; stderr: string; stdout: string }> {
   return new Promise((resolve) => {
     execFile(
       "node",
-      [
-        "--experimental-transform-types",
-        "--disable-warning=ExperimentalWarning",
-        cli,
-        ...args,
-        "--config",
-        path.join(dir, "slots.yaml"),
-      ],
+      ["--experimental-transform-types", "--disable-warning=ExperimentalWarning", cli, ...args],
       // an empty fake home keeps `remote`/`ls` from reading the real ~/.slots/remotes.json
       {
         cwd,
@@ -43,6 +36,9 @@ function runIn(
     );
   });
 }
+
+const runIn = (cwd: string | undefined, ...args: string[]) =>
+  runRaw(cwd, ...args, "--config", path.join(dir, "slots.yaml"));
 
 const run = (...args: string[]) => runIn(undefined, ...args);
 
@@ -179,10 +175,23 @@ describe("remote arguments", () => {
     expect(result.stderr).toContain("unknown remote 'ghost'");
   });
 
-  it("doctor --remote rejects options beyond remote/json", async () => {
+  it("doctor rejects --off and unknown options, and allows --config only with --remote", async () => {
+    const off = await runRaw(undefined, "doctor", "--off");
+    expect(off.code).toBe(2);
+    expect(off.stderr).toContain("'doctor' does not take --off");
+
     const bad = await run("doctor", "--remote", "x", "--tail", "3");
     expect(bad.code).toBe(2);
-    expect(bad.stderr).toContain("'doctor' takes only --remote and --json");
+    expect(bad.stderr).toContain("'doctor' does not take --tail");
+
+    const configOnly = await run("doctor");
+    expect(configOnly.code).toBe(2);
+    expect(configOnly.stderr).toContain("'doctor' takes --config only with --remote");
+
+    // --remote + --config passes flag validation and reaches remote lookup
+    const withConfig = await run("doctor", "--remote", "ghost");
+    expect(withConfig.code).toBe(2);
+    expect(withConfig.stderr).toContain("unknown remote 'ghost'");
   });
 
   it("'remote' needs a subcommand and 'remote add' needs all three arguments", async () => {
@@ -190,9 +199,25 @@ describe("remote arguments", () => {
     expect(bare.code).toBe(2);
     expect(bare.stderr).toContain("needs a subcommand");
 
-    const add = await run("remote", "add", "box", "host.only");
+    const add = await runRaw(undefined, "remote", "add", "box", "host.only");
     expect(add.code).toBe(2);
     expect(add.stderr).toContain("needs <name> <ssh-host> <remote-path>");
+  });
+
+  it("'remote' subcommands reject flags they do not accept", async () => {
+    const addConfig = await run("remote", "add", "box", "box.lan", "/p");
+    expect(addConfig.code).toBe(2);
+    expect(addConfig.stderr).toContain("'remote add' does not take --config");
+
+    for (const args of [
+      ["remote", "ls", "--bin", "/b"],
+      ["remote", "rm", "box", "--bin", "/b"],
+      ["remote", "check", "box", "--bin", "/b"],
+    ]) {
+      const result = await run(...args);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(`'remote ${args[1]}' does not take --bin`);
+    }
   });
 
   it("'remote ls' reports an empty remote list instead of failing", async () => {

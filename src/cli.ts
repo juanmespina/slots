@@ -4,7 +4,6 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { aliasForBranch } from "./alias.ts";
-import { isSlotNumber } from "./alias.ts";
 import {
   down,
   exec,
@@ -18,47 +17,34 @@ import {
   stop,
   up,
   watch,
-  type PortInfo,
   type SlotInfo,
   SlotsError,
 } from "./commands.ts";
 import { ConfigError, loadConfig, type Config } from "./config.ts";
 import type { ErrorCode } from "./errors.ts";
-import {
-  focus,
-  focusOff,
-  focusRemote,
-  focusedTarget,
-  releaseFocus,
-  type Forward,
-} from "./focus.ts";
+import { focus, focusOff } from "./focus.ts";
 import { init } from "./init.ts";
 import { collectDoctor, doctor } from "./preflight.ts";
 import { divertStreamedOutput } from "./process.ts";
 import {
+  printRemoteSlot,
+  reconnectCommand,
+  remoteContextCommand,
+  remoteDispatch,
+  remoteLs,
+  remoteSlotInfos,
+  tryRemoteRoute,
+} from "./remote-commands.ts";
+import {
   namedRemotes,
   remoteAdd,
-  remoteJson,
-  remotePorts,
   remoteRemove,
-  remoteStream,
   resolveRemote,
   verifyRemote,
   type Remote,
 } from "./remotes.ts";
 import { lookupFolder } from "./registry.ts";
 import { listSnapshots, removeSnapshot, reset, snapshot } from "./snapshot.ts";
-import {
-  listTunnels,
-  matchTunnel,
-  openTunnel,
-  readTunnelRecord,
-  reconnectTunnel,
-  stopTunnel,
-  tunnelAlive,
-  tunnelFile,
-  type TunnelStatus,
-} from "./tunnel.ts";
 
 // which options each command understands; anything else is rejected instead of ignored
 const COMMAND_OPTIONS: Record<string, string[]> = {
@@ -76,7 +62,7 @@ const COMMAND_OPTIONS: Record<string, string[]> = {
   exec: ["config", "remote", "help"],
   snapshot: ["config", "json", "help"],
   reset: ["config", "snapshot", "hooks", "remote", "json", "help"],
-  doctor: ["remote", "json", "help"],
+  doctor: ["config", "remote", "json", "help"],
   remote: ["config", "bin", "json", "help"],
   reconnect: ["config", "remote", "json", "help"],
 };
@@ -275,40 +261,6 @@ async function main(): Promise<void> {
   ) {
     throw new SlotsError(`unexpected argument '${extra[0]}'`, "usage");
   }
-  if (command === "doctor") {
-    if (slotArg !== undefined) throw new SlotsError(`unexpected argument '${slotArg}'`, "usage");
-    if (
-      ["config", "compose", "branch", "worktree", "tail", "snapshot", "bin"].some(
-        (k) => values[k as never] !== undefined,
-      ) ||
-      values.force ||
-      values.follow ||
-      values.hooks
-    ) {
-      throw new SlotsError("'doctor' takes only --remote and --json", "usage");
-    }
-    if (values.remote !== undefined) {
-      const config = await optionalConfig(values.config);
-      const remote = await resolveRemote(values.remote, config);
-      const { checks } = await verifyRemote(remote);
-      if (jsonRequested) {
-        emit({ ok: checks.every((check) => check.ok), remote: remote.name, checks });
-      } else {
-        console.log(`remote '${remote.name}' (${remote.host}):`);
-        for (const check of checks) console.log(`${check.ok ? "ok" : "FAIL"}  ${check.detail}`);
-      }
-      if (!checks.every((check) => check.ok)) process.exitCode = 1;
-      return;
-    }
-    if (jsonRequested) {
-      const report = await collectDoctor();
-      emit({ ok: report.checks.every((status) => status.ok), ...report });
-      if (!report.checks.every((status) => status.ok)) process.exitCode = 1;
-      return;
-    }
-    if (!(await doctor())) process.exitCode = 1;
-    return;
-  }
   const commands = new Set([
     "init",
     "up",
@@ -324,6 +276,7 @@ async function main(): Promise<void> {
     "exec",
     "snapshot",
     "reset",
+    "doctor",
     "remote",
     "reconnect",
   ]);
@@ -368,18 +321,46 @@ async function main(): Promise<void> {
     console.warn = (...args: unknown[]) => console.error(...args);
   }
 
+  if (command === "doctor") {
+    if (values.remote === undefined && values.config !== undefined) {
+      throw new SlotsError("'doctor' takes --config only with --remote", "usage");
+    }
+    if (values.remote !== undefined) {
+      const config = await optionalConfig(values.config);
+      const remote = await resolveRemote(values.remote, config);
+      const { checks } = await verifyRemote(remote);
+      if (jsonRequested) {
+        emit({ ok: checks.every((check) => check.ok), remote: remote.name, checks });
+      } else {
+        console.log(`remote '${remote.name}' (${remote.host}):`);
+        for (const check of checks) console.log(`${check.ok ? "ok" : "FAIL"}  ${check.detail}`);
+      }
+      if (!checks.every((check) => check.ok)) process.exitCode = 1;
+      return;
+    }
+    if (jsonRequested) {
+      const report = await collectDoctor();
+      emit({ ok: report.checks.every((status) => status.ok), ...report });
+      if (!report.checks.every((status) => status.ok)) process.exitCode = 1;
+      return;
+    }
+    if (!(await doctor())) process.exitCode = 1;
+    return;
+  }
+
   if (command === "remote") {
     return remoteCommands(slotArg, extra, values.config, values.bin);
   }
 
   if (command === "reconnect") {
-    return reconnectCommand(slotArg, values.remote, values.config);
+    const config = await configFor(process.cwd(), values.config);
+    return reconnectCommand(config, slotArg, values.remote, jsonRequested);
   }
 
   if (command === "ls") {
     const config = await configFor(process.cwd(), values.config);
     if (values.remote !== undefined) {
-      return remoteLs(await resolveRemote(values.remote, config), config);
+      return remoteLs(await resolveRemote(values.remote, config), config, jsonRequested);
     }
     const context = { config };
     const slots: SlotInfo[] = [];
@@ -394,7 +375,14 @@ async function main(): Promise<void> {
   if (values.remote !== undefined) {
     const config = await configFor(process.cwd(), values.config);
     const remote = await resolveRemote(values.remote, config);
-    return remoteDispatch(command, remote, config, { slotArg, extra, services, values, execTail });
+    return remoteDispatch(command, remote, config, {
+      slotArg,
+      extra,
+      services,
+      values,
+      execTail,
+      json: jsonRequested,
+    });
   }
 
   if (command === "snapshot") {
@@ -420,25 +408,10 @@ async function main(): Promise<void> {
   // Every slot command takes <slot|alias>; without one the slot comes from the folder.
   const targetOf = (arg: string | undefined) =>
     resolveTarget({ arg, configFile: values.config, cwd: process.cwd() });
-
-  // Local resolution first: an alias that resolves locally always wins. A remote slot
-  // is found only through its recorded tunnel — an unknown local alias, or a slot
-  // number that exists in no local slot folder, routes when exactly one remote matches.
-  const remoteRoute = async (arg: string, config?: Config): Promise<Remote | null> => {
-    const use = config ?? (await configFor(process.cwd(), values.config));
-    const matches = matchTunnel(await listTunnels(use), arg).filter(
-      (status, index, all) =>
-        all.findIndex((other) => other.record.remote === status.record.remote) === index,
-    );
-    if (matches.length === 0) return null;
-    const names = [...new Set(matches.map((status) => status.record.remote))];
-    if (names.length > 1) {
-      throw new SlotsError(
-        `'${arg}' matches remote slots on ${names.join(", ")}; pass --remote <name>`,
-        "usage",
-      );
-    }
-    return resolveRemote(names[0] as string, use);
+  const routeEnv = {
+    cwd: process.cwd(),
+    configFile: values.config,
+    configFor: () => configFor(process.cwd(), values.config),
   };
 
   if (command === "up") {
@@ -463,8 +436,8 @@ async function main(): Promise<void> {
 
   if (command === "context") {
     if (slotArg !== undefined) {
-      const remote = await tryRemoteRoute(command, slotArg);
-      if (remote !== null) return remoteContextCommand(remote, slotArg);
+      const remote = await tryRemoteRoute(routeEnv, slotArg);
+      if (remote !== null) return remoteContextCommand(remote, slotArg, jsonRequested);
     }
     const target = await targetOf(slotArg);
     const info = await showContext(target.config, target.slot);
@@ -473,6 +446,19 @@ async function main(): Promise<void> {
   }
 
   if (command === "logs") {
+    if (slotArg !== undefined) {
+      const remote = await tryRemoteRoute(routeEnv, slotArg);
+      if (remote !== null) {
+        return remoteDispatch("logs", remote, await configFor(process.cwd(), values.config), {
+          slotArg,
+          extra,
+          services,
+          values,
+          execTail,
+          json: jsonRequested,
+        });
+      }
+    }
     // inside a slot folder the first positional may be the service, not the slot
     let service = extra[0];
     let target;
@@ -481,16 +467,6 @@ async function main(): Promise<void> {
     } catch (error) {
       if (!(error instanceof SlotsError) || !error.message.startsWith("unknown alias")) {
         throw error;
-      }
-      const remote = await tryRemoteRoute(command, slotArg as string);
-      if (remote !== null) {
-        return remoteStream(remote, [
-          "logs",
-          slotArg as string,
-          ...(service === undefined ? [] : [service]),
-          ...(values.tail === undefined ? [] : ["--tail", values.tail]),
-          ...(values.follow ? ["--follow"] : []),
-        ]);
       }
       target = await targetOf(undefined);
       service = slotArg;
@@ -508,20 +484,25 @@ async function main(): Promise<void> {
     // execTail is <slot|alias>? <service> <cmd...> exactly as typed; -- before the
     // command is optional and dropped
     let [slotOrService, service, ...cmd] = execTail;
+    if (slotOrService !== undefined) {
+      const remote = await tryRemoteRoute(routeEnv, slotOrService);
+      if (remote !== null) {
+        return remoteDispatch("exec", remote, await configFor(process.cwd(), values.config), {
+          slotArg: slotOrService,
+          extra,
+          services,
+          values,
+          execTail,
+          json: jsonRequested,
+        });
+      }
+    }
     let target;
     try {
       target = await targetOf(slotOrService);
     } catch (error) {
       if (!(error instanceof SlotsError) || !error.message.startsWith("unknown alias")) {
         throw error;
-      }
-      if (slotOrService !== undefined) {
-        const remote = await tryRemoteRoute(command, slotOrService);
-        if (remote !== null) {
-          return remoteStream(remote, ["exec", ...execTail], {
-            tty: process.stdin.isTTY === true,
-          });
-        }
       }
       target = await targetOf(undefined);
       service = slotOrService;
@@ -545,7 +526,7 @@ async function main(): Promise<void> {
   // A slot/alias argument that resolves to a remote tunnel routes the command there.
   let remoteTarget: Remote | null = null;
   if (slotArg !== undefined && ROUTABLE.has(command)) {
-    remoteTarget = await tryRemoteRoute(command, slotArg);
+    remoteTarget = await tryRemoteRoute(routeEnv, slotArg);
   }
   if (remoteTarget !== null) {
     return remoteDispatch(command, remoteTarget, await configFor(process.cwd(), values.config), {
@@ -554,6 +535,7 @@ async function main(): Promise<void> {
       services,
       values,
       execTail,
+      json: jsonRequested,
     });
   }
 
@@ -587,28 +569,6 @@ async function main(): Promise<void> {
     }
     default:
       throw new SlotsError(`unknown command '${command}'\n\n${USAGE}`, "usage");
-  }
-
-  // Route a slot/alias argument to a remote when nothing local answers it: an alias
-  // that fails resolveTarget, or a slot number with no local slot folder. Local
-  // resolution is tried inside, so ordering with the local commands is unchanged.
-  async function tryRemoteRoute(command: string, arg: string): Promise<Remote | null> {
-    try {
-      const target = await targetOf(arg);
-      // a slot number always "resolves"; route only when no local slot folder exists
-      if (
-        !isSlotNumber(arg) ||
-        existsSync(path.join(target.config.slotsDir, target.config.name, arg))
-      ) {
-        return null;
-      }
-      return await remoteRoute(arg, target.config);
-    } catch (error) {
-      if (!(error instanceof SlotsError) || !error.message.startsWith("unknown alias")) {
-        throw error;
-      }
-      return await remoteRoute(arg);
-    }
   }
 }
 
@@ -654,6 +614,9 @@ async function remoteCommands(
 ): Promise<void> {
   switch (sub) {
     case "add": {
+      if (configFile !== undefined) {
+        throw new SlotsError("'remote add' does not take --config", "usage");
+      }
       const [name, host, remotePath] = args;
       if (args.length !== 3) {
         throw new SlotsError("'remote add' needs <name> <ssh-host> <remote-path>", "usage");
@@ -673,6 +636,7 @@ async function remoteCommands(
       return;
     }
     case "ls": {
+      if (bin !== undefined) throw new SlotsError("'remote ls' does not take --bin", "usage");
       if (args.length !== 0) throw new SlotsError(`unexpected argument '${args[0]}'`, "usage");
       const remotes = await namedRemotes(await optionalConfig(configFile));
       if (jsonRequested) {
@@ -692,6 +656,7 @@ async function remoteCommands(
       return;
     }
     case "rm": {
+      if (bin !== undefined) throw new SlotsError("'remote rm' does not take --bin", "usage");
       if (args.length !== 1) throw new SlotsError("'remote rm' needs a remote name", "usage");
       const name = args[0] as string;
       await remoteRemove(name, await optionalConfig(configFile));
@@ -700,6 +665,7 @@ async function remoteCommands(
       return;
     }
     case "check": {
+      if (bin !== undefined) throw new SlotsError("'remote check' does not take --bin", "usage");
       if (args.length !== 1) throw new SlotsError("'remote check' needs a remote name", "usage");
       const name = args[0] as string;
       const remote = await resolveRemote(name, await optionalConfig(configFile));
@@ -723,344 +689,6 @@ async function remoteCommands(
     }
     default:
       throw new SlotsError(`'remote' needs a subcommand: add, ls, rm or check`, "usage");
-  }
-}
-
-interface RemoteArgs {
-  slotArg?: string | undefined;
-  extra: string[];
-  services: string[];
-  values: {
-    branch?: string | undefined;
-    worktree?: string[] | undefined;
-    tail?: string | undefined;
-    follow: boolean;
-    snapshot?: string | undefined;
-    hooks: boolean;
-    force: boolean;
-  };
-  execTail: string[];
-}
-
-/** Runs a slot command against `remote`; shared by --remote and by remote auto-routing. */
-async function remoteDispatch(
-  command: string,
-  remote: Remote,
-  config: Config,
-  args: RemoteArgs,
-): Promise<void> {
-  const { slotArg, extra, services, values, execTail } = args;
-  const positional = slotArg === undefined ? [] : [slotArg];
-  switch (command) {
-    case "up": {
-      const result = (await remoteJson(remote, [
-        "up",
-        ...positional,
-        ...(values.branch === undefined ? [] : ["--branch", values.branch]),
-        ...(values.worktree ?? []).flatMap((worktree) => ["--worktree", worktree]),
-        ...(values.force ? ["--force"] : []),
-        ...services,
-      ])) as unknown as {
-        slot: number;
-        alias?: string;
-        project: string;
-        repoDirs: Record<string, string>;
-        ports: PortInfo[];
-      };
-      const ports = (result.ports ?? []).filter((port) => port.host !== undefined);
-      for (const port of result.ports ?? []) {
-        if (port.host === undefined) {
-          console.warn(`${port.service}: Docker has not assigned a host port; it is not tunneled`);
-        }
-      }
-      const record =
-        ports.length === 0
-          ? null
-          : await openTunnel(config, {
-              remote,
-              slot: result.slot,
-              ...(result.alias === undefined ? {} : { alias: result.alias }),
-              ports: ports.map((port) => ({
-                service: port.service,
-                remotePort: port.host as number,
-                ...(port.base === undefined ? {} : { base: port.base }),
-              })),
-            });
-      if (jsonRequested) {
-        emit({
-          ok: true,
-          remote: remote.name,
-          ...result,
-          ...(record === null ? {} : { mappings: record.mappings }),
-        });
-        return;
-      }
-      console.log(
-        `Slot ${result.slot}${result.alias === undefined ? "" : ` (${result.alias})`} is up on '${remote.name}' (${remote.host}). Repos there:`,
-      );
-      for (const [name, dir] of Object.entries(result.repoDirs ?? {})) {
-        console.log(`  ${name}: ${remote.host}:${dir}`);
-      }
-      for (const mapping of record?.mappings ?? []) {
-        const remapped = mapping.localPort !== mapping.remotePort;
-        console.log(
-          `  ${mapping.service}: http://localhost:${mapping.localPort} -> ${remote.name}:${mapping.remotePort}` +
-            (remapped ? ` (local :${mapping.remotePort} was busy)` : ""),
-        );
-      }
-      return;
-    }
-    case "down": {
-      if (slotArg === undefined) {
-        throw new SlotsError("'down --remote' needs a slot or alias", "usage");
-      }
-      const tunnel = matchTunnel(await listTunnels(config), slotArg).find(
-        (status) => status.record.remote === remote.name,
-      );
-      const result = (await remoteJson(remote, [
-        "down",
-        slotArg,
-        ...(values.force ? ["--force"] : []),
-      ])) as unknown as { slot: number };
-      // the slot is gone remotely: drop the tunnel and any focus pointing through it
-      if (tunnel !== undefined) {
-        await releaseFocus(config, tunnel.record.slot, remote.name);
-        const stopped = await stopTunnel(config, remote.name, tunnel.record.slot);
-        if (stopped === "unverified") {
-          console.warn(
-            `the recorded tunnel process (pid ${tunnel.record.pid}) could not be verified; leaving it running`,
-          );
-        }
-      }
-      if (jsonRequested) emit({ ok: true, remote: remote.name, ...result });
-      else console.log(`Slot ${result.slot} on '${remote.name}' removed.`);
-      return;
-    }
-    case "stop":
-    case "start":
-      return remoteStream(remote, [command, ...positional]);
-    case "context":
-      return remoteContextCommand(remote, slotArg);
-    case "logs":
-      return remoteStream(remote, [
-        "logs",
-        ...positional,
-        ...extra.slice(0, 1),
-        ...(values.tail === undefined ? [] : ["--tail", values.tail]),
-        ...(values.follow ? ["--follow"] : []),
-      ]);
-    case "exec":
-      return remoteStream(remote, ["exec", ...execTail], {
-        tty: process.stdin.isTTY === true,
-      });
-    case "reset": {
-      const result = await remoteJson(remote, [
-        "reset",
-        ...positional,
-        ...(values.snapshot === undefined ? [] : ["--snapshot", values.snapshot]),
-        ...(values.hooks ? ["--hooks"] : []),
-        ...services,
-      ]);
-      if (jsonRequested) emit({ ok: true, remote: remote.name, ...result });
-      else console.log(`slot ${slotArg} on '${remote.name}' was reset`);
-      return;
-    }
-    case "focus":
-      return focusRemoteSlot(config, remote, slotArg);
-    default:
-      throw new SlotsError(`'${command}' does not take --remote`, "usage");
-  }
-}
-
-async function remoteContextCommand(remote: Remote, slotArg: string | undefined): Promise<void> {
-  const args = ["context", ...(slotArg === undefined ? [] : [slotArg])];
-  if (jsonRequested) {
-    emit({ ok: true, remote: remote.name, ...(await remoteJson(remote, args)) });
-    return;
-  }
-  return remoteStream(remote, args);
-}
-
-/**
- * `slots focus` on a remote slot: make sure its tunnel is alive (reopening it when the
- * record is dead or missing), then bind each canonical base port locally.
- */
-async function focusRemoteSlot(
-  config: Config,
-  remote: Remote,
-  slotArg: string | undefined,
-): Promise<void> {
-  if (slotArg === undefined) {
-    throw new SlotsError("'focus' needs a slot or alias", "usage");
-  }
-  const { context, ports } = await remotePorts(remote, slotArg);
-  if (ports.length > 0 && ports.every((port) => port.base === undefined)) {
-    throw new SlotsError(
-      `remote '${remote.name}' does not report canonical ports — update slots on ${remote.host}`,
-    );
-  }
-  const file = tunnelFile(config, remote.name, context.slot);
-  let record = await readTunnelRecord(file);
-  if (record !== null && !(await tunnelAlive(record))) {
-    console.log(`the tunnel to '${remote.name}' slot ${context.slot} is down; reconnecting`);
-    record = await reconnectTunnel(config, remote, record, ports);
-  } else if (record === null) {
-    record = await openTunnel(config, {
-      remote,
-      slot: context.slot,
-      ...(context.alias === undefined ? {} : { alias: context.alias }),
-      ports,
-    });
-    console.log(`opened the tunnel to '${remote.name}' slot ${context.slot}`);
-  }
-  const localPorts = new Map(record.mappings.map((m) => [m.remotePort, m.localPort]));
-  const forwards: Forward[] = ports.flatMap((port) => {
-    const localPort = localPorts.get(port.remotePort);
-    if (port.base === undefined || localPort === undefined) return [];
-    return [
-      {
-        service: port.service,
-        protocol: "tcp",
-        hostIp: null,
-        base: port.base,
-        remotePort: port.remotePort,
-        target: localPort,
-      },
-    ];
-  });
-  await focusRemote({ config }, remote.name, context.slot, forwards);
-}
-
-/**
- * `slots reconnect [slot|alias] [--remote name]`: reopen dead tunnels. With no
- * argument every recorded tunnel is checked; a live tunnel is left alone.
- */
-async function reconnectCommand(
-  slotArg: string | undefined,
-  remoteName: string | undefined,
-  configFile: string | undefined,
-): Promise<void> {
-  const config = await configFor(process.cwd(), configFile);
-  let statuses = await listTunnels(config);
-  if (remoteName !== undefined) {
-    await resolveRemote(remoteName, config); // an unknown name is a usage error, not "no tunnels"
-    statuses = statuses.filter((status) => status.record.remote === remoteName);
-  }
-  if (slotArg !== undefined) statuses = matchTunnel(statuses, slotArg);
-  if (statuses.length === 0) {
-    if (slotArg !== undefined || remoteName !== undefined) {
-      throw new SlotsError("no remote slot tunnel matches", "usage");
-    }
-    if (jsonRequested) emit({ ok: true, tunnels: [] });
-    else console.log("no remote slot tunnels recorded");
-    return;
-  }
-  const results: Record<string, unknown>[] = [];
-  let failed = false;
-  for (const status of statuses) {
-    const { record } = status;
-    try {
-      const remote = await resolveRemote(record.remote, config);
-      if (status.connected) {
-        console.log(`tunnel to '${record.remote}' slot ${record.slot} is already connected`);
-        results.push({ remote: record.remote, slot: record.slot, connected: true });
-        continue;
-      }
-      const { ports } = await remotePorts(remote, String(record.slot));
-      const fresh = await reconnectTunnel(config, remote, record, ports);
-      console.log(`reconnected '${record.remote}' slot ${record.slot}:`);
-      for (const mapping of fresh.mappings) {
-        console.log(
-          `  ${mapping.service}: http://localhost:${mapping.localPort} -> ${remote.name}:${mapping.remotePort}`,
-        );
-      }
-      results.push({
-        remote: record.remote,
-        slot: record.slot,
-        connected: true,
-        mappings: fresh.mappings,
-      });
-    } catch (error) {
-      failed = true;
-      const message = (error as Error).message;
-      console.warn(`could not reconnect '${record.remote}' slot ${record.slot}: ${message}`);
-      results.push({ remote: record.remote, slot: record.slot, connected: false, error: message });
-    }
-  }
-  if (jsonRequested) emit({ ok: !failed, tunnels: results });
-  if (failed) process.exitCode = 1;
-}
-
-/** Slots of one remote with host + tunnel annotation, for `ls` and `ls --remote`. */
-async function remoteSlotsOf(
-  remote: Remote,
-  tunnels: TunnelStatus[],
-  focused: { slot: number; remote?: string } | null,
-): Promise<SlotInfo[]> {
-  const payload = await remoteJson(remote, ["ls"], { timeout: 20_000 });
-  const slots = (payload.slots ?? []) as SlotInfo[];
-  for (const slot of slots) {
-    slot.host = remote.name;
-    const status = tunnels.find(
-      (tunnel) => tunnel.record.remote === remote.name && tunnel.record.slot === slot.slot,
-    );
-    if (status !== undefined) {
-      slot.tunnel = status.connected ? "connected" : "disconnected";
-      if (status.connected) {
-        const localPorts = new Map(status.record.mappings.map((m) => [m.remotePort, m.localPort]));
-        for (const port of slot.ports) {
-          const localPort = port.host === undefined ? undefined : localPorts.get(port.host);
-          if (localPort !== undefined) port.localPort = localPort;
-        }
-      }
-    }
-    if (focused?.remote === remote.name && focused.slot === slot.slot) slot.focused = true;
-  }
-  return slots;
-}
-
-/** Every configured remote's slots; an unreachable remote warns and contributes none. */
-async function remoteSlotInfos(config: Config): Promise<SlotInfo[]> {
-  const remotes = await namedRemotes(config);
-  if (remotes.size === 0) return [];
-  const tunnels = await listTunnels(config);
-  const focused = await focusedTarget(config);
-  const groups = await Promise.all(
-    [...remotes.values()].map(async (remote) => {
-      try {
-        return await remoteSlotsOf(remote, tunnels, focused);
-      } catch (error) {
-        console.warn(`remote '${remote.name}' is unreachable: ${(error as Error).message}`);
-        return [];
-      }
-    }),
-  );
-  return groups.flat();
-}
-
-async function remoteLs(remote: Remote, config: Config): Promise<void> {
-  const tunnels = await listTunnels(config);
-  const focused = await focusedTarget(config);
-  const slots = await remoteSlotsOf(remote, tunnels, focused);
-  for (const info of slots) printRemoteSlot(info);
-  if (jsonRequested) emit({ ok: true, remote: remote.name, slots });
-}
-
-function printRemoteSlot(info: SlotInfo): void {
-  console.log(
-    `slot ${info.slot}${info.alias === undefined ? "" : ` (${info.alias})`} on '${info.host}'` +
-      `  ${info.status}` +
-      `${info.tunnel === undefined ? "" : `  tunnel ${info.tunnel}`}` +
-      `${info.focused ? "  (focused)" : ""}`,
-  );
-  for (const port of info.ports) {
-    const remoteSide = port.host === undefined ? "not assigned" : `${info.host}:${port.host}`;
-    console.log(
-      `  ${port.service}: ` +
-        (port.localPort === undefined
-          ? `${remoteSide} (not forwarded locally)`
-          : `http://localhost:${port.localPort} -> ${remoteSide}`),
-    );
   }
 }
 
