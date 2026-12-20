@@ -22,6 +22,11 @@ import type { ComposeModel } from "../src/compose.ts";
 
 // The worker is spawned as `node src/focus-worker.ts`, so these tests run the real
 // forwarder: no docker needed, the shifted ports are plain local servers.
+vi.mock("../src/docker.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/docker.ts")>();
+  return { ...actual, serviceStates: () => Promise.resolve(new Map<string, string>()) };
+});
+
 let dir: string;
 let config: Config;
 const children: ChildProcess[] = [];

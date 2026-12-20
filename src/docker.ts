@@ -112,17 +112,23 @@ export function readSlotModel(composeFile: string, slot: number): ComposeModel |
   }
 }
 
-async function psRows(project: string): Promise<Record<string, unknown>[]> {
+async function psRows(
+  project: string,
+  options?: { timeout?: number },
+): Promise<Record<string, unknown>[]> {
   const out = (
-    await capture("docker", ["compose", "-p", project, "ps", "--all", "--format", "json"])
+    await capture("docker", ["compose", "-p", project, "ps", "--all", "--format", "json"], options)
   ).trim();
   // compose prints one JSON array or, in newer versions, one object per line
   const lines = out.startsWith("[") ? [out] : out.split("\n").filter(Boolean);
   return lines.flatMap((line) => JSON.parse(line) as unknown) as Record<string, unknown>[];
 }
 
-export async function serviceStates(project: string): Promise<Map<string, string>> {
-  const rows = (await psRows(project)) as { Service: string; State: string }[];
+export async function serviceStates(
+  project: string,
+  options?: { timeout?: number },
+): Promise<Map<string, string>> {
+  const rows = (await psRows(project, options)) as { Service: string; State: string }[];
   return new Map(rows.map((row) => [row.Service, row.State]));
 }
 

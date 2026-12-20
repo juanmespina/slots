@@ -297,6 +297,8 @@ export interface PortInfo {
   base?: number | undefined;
   /** For a remote slot with a live tunnel: the local port its host port is reached on. */
   localPort?: number | undefined;
+  /** Transport protocol ("tcp" or "udp"); omitted by older remotes (treated as tcp). */
+  protocol?: string | undefined;
   target: number;
 }
 
@@ -322,9 +324,11 @@ export function portInfos(
         !ephemeral && slot !== undefined && step !== undefined
           ? Number(port.published) - slot * step
           : undefined;
+      const protocol = typeof port.protocol === "string" ? port.protocol : "tcp";
       ports.push({
         service: name,
         target: Number(port.target),
+        protocol,
         ...(host === undefined ? {} : { host }),
         ...(base === undefined || base <= 0 ? {} : { base }),
       });
@@ -1614,6 +1618,7 @@ export interface ContextInfo {
       host: string;
       hostPort?: number | undefined;
       base?: number | undefined;
+      protocol?: string | undefined;
       target: number;
     }[];
   }[];
@@ -1682,11 +1687,13 @@ export async function showContext(config: Config, slot: number): Promise<Context
         const ephemeral = isEphemeralPort(port.published);
         const bound = ephemeral ? assignedPort(assigned, name, port) : Number(port.published);
         const base = !ephemeral && bound !== undefined ? bound - slot * step : undefined;
+        const protocol = typeof port.protocol === "string" ? port.protocol : "tcp";
         host = bound === undefined ? "not assigned yet" : `localhost:${bound}`;
         entry.ports.push({
           host,
           hostPort: bound,
           ...(base === undefined || base <= 0 ? {} : { base }),
+          protocol,
           target: Number(port.target),
         });
       }

@@ -20,6 +20,7 @@ import { assertSlot, paths, writePrivateFile, type CommandContext } from "./stat
 
 const READY_TIMEOUT_MS = 10_000;
 const DEAD_TIMEOUT_MS = 3_000;
+const DOCKER_PS_TIMEOUT_MS = 5_000;
 
 interface FocusRecord {
   pid: number;
@@ -285,7 +286,9 @@ async function focusUnlocked({ config }: CommandContext, slot: number): Promise<
   // base port would fail the whole focus for ports that have nothing to reach anyway.
   // An empty ps (project never created, or the query failed) keeps every declared
   // forward — the binds then just have no listener behind them.
-  const states = await serviceStates(slotPaths.project).catch(() => new Map<string, string>());
+  const states = await serviceStates(slotPaths.project, { timeout: DOCKER_PS_TIMEOUT_MS }).catch(
+    () => new Map<string, string>(),
+  );
   const running =
     states.size > 0
       ? new Set([...states].filter(([, s]) => s === "running").map(([n]) => n))
