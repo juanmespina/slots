@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.ts";
 import { SlotsError } from "../src/errors.ts";
+import { capture, ProcessError } from "../src/process.ts";
 import {
   loadRemotesFile,
   namedRemotes,
@@ -11,6 +12,7 @@ import {
   probeRemoteBin,
   remoteAdd,
   remoteCommand,
+  remotePorts,
   remoteDir,
   remoteJson,
   remotePayload,
@@ -33,7 +35,11 @@ const remote = (overrides: Partial<Remote> = {}): Remote => ({
   ...overrides,
 });
 
-// an ssh that answers the probes remoteAdd/verifyRemote make, in call order
+// an ssh that answers the probes remoteAdd/verifyRemote make. It mirrors real behavior
+// for a remote command that answers JSON and fails: real ssh relays the remote's exit
+// code AND its stdout, and sshCapture hands that stdout back (so ok:false payloads
+// reach remoteJson). `fails` entries model that: the command's reply is the stdout the
+// remote printed before exiting non-zero.
 function fakeSsh(replies: Record<string, string> = {}): {
   ssh: SshRunner;
   commands: string[];
@@ -44,8 +50,8 @@ function fakeSsh(replies: Record<string, string> = {}): {
     for (const [needle, reply] of Object.entries(replies)) {
       if (command.includes(needle)) return reply;
     }
-    if (command.includes("-d ") && command.includes("echo ok")) return "ok\n";
-    if (command.includes("-f ") && command.includes("echo yes")) return "yes\n";
+    if (command.includes("-d ")) return "ok\n"; // `&& echo ok || echo no` probe
+    if (command.includes("-f ")) return "yes\n"; // slots.yaml probe
     if (command.includes("doctor --json")) return JSON.stringify({ ok: true, checks: [] });
     if (command === "true") return "";
     return "";
@@ -82,7 +88,7 @@ describe("quoting", () => {
   it("remoteCommand cds into the project and single-quotes every argument", () => {
     expect(
       remoteCommand({ host: "h", path: "~/proj", bin: "/home/u/bin/slots" }, ["up", "2"]),
-    ).toBe("cd \"$HOME/proj\" && '/home/u/bin/slots' 'up' '2'");
+    ).toBe("cd -- \"$HOME/proj\" && '/home/u/bin/slots' 'up' '2'");
   });
 });
 
@@ -128,6 +134,14 @@ describe("remotes.json", () => {
     writeFileSync(remotesFile(), "not json");
     await expect(loadRemotesFile(home)).rejects.toThrow(/cannot read/);
     writeFileSync(remotesFile(), '{"box":{"host":1}}');
+    await expect(loadRemotesFile(home)).rejects.toThrow(/not valid/);
+  });
+
+  it("rejects entries with an option-like host or a path-traversing name", async () => {
+    mkdirSync(path.dirname(remotesFile()), { recursive: true });
+    writeFileSync(remotesFile(), '{"box":{"host":"-oProxyCommand=evil","path":"/p"}}');
+    await expect(loadRemotesFile(home)).rejects.toThrow(/not valid/);
+    writeFileSync(remotesFile(), '{"../escape":{"host":"h","path":"/p"}}');
     await expect(loadRemotesFile(home)).rejects.toThrow(/not valid/);
   });
 
@@ -281,10 +295,12 @@ describe("probing and invoking", () => {
       { ssh },
     );
     expect(payload.slots).toEqual([{ slot: 1 }]);
-    expect(commands.at(-1)).toBe(`cd "/srv/app" && '/r/bin/slots' 'ls' '--json'`);
+    expect(commands.at(-1)).toBe(`cd -- "/srv/app" && '/r/bin/slots' 'ls' '--json'`);
   });
 
   it("a remote SlotsError keeps its code through remoteJson", async () => {
+    // what real ssh hands back: the remote printed the payload and exited non-zero,
+    // and sshCapture returns that stdout instead of failing
     const ssh: SshRunner = async () => '{"ok":false,"code":"busy","message":"slot is locked"}';
     try {
       await remoteJson(remote({ name: "j2", host: "h-j2", bin: "/b" }), ["down", "1"], { ssh });
@@ -293,6 +309,54 @@ describe("probing and invoking", () => {
       expect((error as SlotsError).code).toBe("busy");
       expect((error as Error).message).toContain("slot is locked");
     }
+  });
+
+  it("capture keeps stdout on a real non-zero exit — the relay remoteJson relies on", async () => {
+    // a child that prints a JSON answer and exits 4, like `slots down --json` refusing
+    try {
+      await capture(process.execPath, [
+        "-e",
+        'process.stdout.write("{\\"ok\\":false,\\"code\\":\\"safety\\"}"); process.exit(4)',
+      ]);
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(ProcessError);
+      expect((error as ProcessError).code).toBe(4);
+      expect(JSON.parse((error as ProcessError).stdout)).toMatchObject({
+        ok: false,
+        code: "safety",
+      });
+    }
+  });
+
+  it("remotePorts keeps only the published TCP ports of running services", async () => {
+    const ssh: SshRunner = async () =>
+      JSON.stringify({
+        ok: true,
+        slot: 2,
+        broughtUp: true,
+        services: [
+          {
+            name: "web",
+            state: "running",
+            ports: [{ host: "localhost:3100", hostPort: 3100, base: 3000, target: 80 }],
+          },
+          // a stopped service has nothing to forward to
+          { name: "db", state: "exited", ports: [{ hostPort: 5432, target: 5432 }] },
+          // ssh -L cannot carry UDP
+          {
+            name: "dns",
+            state: "running",
+            ports: [{ hostPort: 5053, protocol: "udp", target: 53 }],
+          },
+          // running but no bound host port yet (ephemeral, unassigned)
+          { name: "waiter", state: "running", ports: [{ host: "not assigned", target: 9 }] },
+        ],
+      });
+    const { ports } = await remotePorts(remote({ name: "rp", host: "h-rp", bin: "/b" }), "2", {
+      ssh,
+    });
+    expect(ports).toEqual([{ service: "web", remotePort: 3100, base: 3000 }]);
   });
 
   it("verifyRemote runs the dir probe, bin probe and remote doctor in order", async () => {

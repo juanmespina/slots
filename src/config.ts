@@ -56,11 +56,24 @@ const duration = z
   .regex(/^[1-9]\d*[smh]$/, "must look like 120s, 5m or 1h")
   .default("120s");
 
+// A remote name names files under <slotsDir>/<name>/tunnels/, so it must stay a plain
+// identifier — path separators and `..` would escape that folder, and an all-digit
+// name would collide with slot numbers.
+export const remoteNameSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, "use letters, digits, '.', '_' or '-'")
+  .refine((name) => !/^\d+$/.test(name), "an all-digit name clashes with slot numbers");
+
 // One entry of `remotes:` in slots.yaml or ~/.slots/remotes.json: `host` is anything
 // ssh understands (a hostname, user@host or an ~/.ssh/config alias), `path` the remote
 // project folder (leading ~ expands on the remote), `bin` the slots binary there.
+// A host starting with '-' would parse as an ssh option; it is rejected outright even
+// though `--` is passed too, because `ssh host` tolerates no other way to say it.
 export const remoteSpecSchema = z.strictObject({
-  host: z.string().min(1),
+  host: z
+    .string()
+    .min(1)
+    .refine((host) => !host.startsWith("-"), "must not start with '-'"),
   path: z.string().min(1),
   bin: z.string().min(1).optional(),
 });
@@ -98,7 +111,7 @@ const configSchema = z.strictObject({
     )
     .prefault({}),
   // named SSH remotes that run slots themselves; merged over ~/.slots/remotes.json
-  remotes: z.record(z.string(), remoteSpecSchema).prefault({}),
+  remotes: z.record(remoteNameSchema, remoteSpecSchema).prefault({}),
   snapshots: z
     .strictObject({
       source: z.string().min(1).optional(),

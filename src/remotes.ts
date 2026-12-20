@@ -8,7 +8,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { remoteSpecSchema, type Config, type RemoteSpec } from "./config.ts";
+import { remoteNameSchema, remoteSpecSchema, type Config, type RemoteSpec } from "./config.ts";
 import { type ErrorCode, SlotsError } from "./errors.ts";
 import { capture, interactive, ProcessError } from "./process.ts";
 import { writePrivateFile } from "./state.ts";
@@ -18,7 +18,7 @@ export interface Remote extends RemoteSpec {
   name: string;
 }
 
-const remotesSchema = z.record(z.string(), remoteSpecSchema);
+const remotesSchema = z.record(remoteNameSchema, remoteSpecSchema);
 
 export const remotesFile = (home: string = homedir()): string =>
   path.join(home, ".slots", "remotes.json");
@@ -114,7 +114,7 @@ export function remoteDir(p: string): string {
 
 /** The command line the remote login shell runs: `cd <path> && <bin> <args...>`. */
 export function remoteCommand(spec: RemoteSpec & { bin: string }, args: string[]): string {
-  return `cd ${remoteDir(spec.path)} && ${posixQuote(spec.bin)} ${args.map(posixQuote).join(" ")}`;
+  return `cd -- ${remoteDir(spec.path)} && ${posixQuote(spec.bin)} ${args.map(posixQuote).join(" ")}`;
 }
 
 export type SshRunner = (
@@ -140,24 +140,36 @@ function sshFailure(host: string, error: unknown): SlotsError {
 /** `ssh <host> <command>` returning stdout; ssh failures become a readable SlotsError. */
 export const sshCapture: SshRunner = async (remote, command, options = {}) => {
   try {
-    return await capture("ssh", [...SSH_OPTIONS, remote.host, command], options);
+    return await capture("ssh", [...SSH_OPTIONS, "--", remote.host, command], options);
   } catch (error) {
+    // a remote `slots --json` answer travels on stdout even when it exits non-zero
+    // ({ok:false,code,...} keeps its code remotely) — only empty stdout is an ssh failure
+    if (error instanceof ProcessError && error.stdout.trim() !== "") {
+      return error.stdout;
+    }
     throw sshFailure(remote.host, error);
   }
 };
 
 // `ssh host cmd` gets a non-login shell whose PATH misses ~/.local installs, so the
-// profile file and the usual install locations are probed after `command -v`.
-const BIN_PROBE = [
+// profile file and the usual install locations are probed after `command -v`. The probe
+// runs under `sh -c` so a non-POSIX login shell (fish, tcsh) still parses it, and ends
+// in `|| true` so "not found" answers on stdout instead of a non-zero exit.
+const BIN_PROBE_SCRIPT = [
   "command -v slots 2>/dev/null",
   '{ . "$HOME/.profile" >/dev/null 2>&1; command -v slots 2>/dev/null; }',
   'for p in "$HOME/.local/bin/slots" "$HOME/bin/slots" "$HOME/.local/share/pnpm/slots" "$HOME/.npm-global/bin/slots" /usr/local/bin/slots; do [ -x "$p" ] && { printf \'%s\\n\' "$p"; break; }; done',
 ].join(" || ");
+const BIN_PROBE = `sh -c ${posixQuote(`${BIN_PROBE_SCRIPT} || true`)}`;
 
 /** The slots binary on the remote: `bin` when configured, else probed over ssh. */
-export async function probeRemoteBin(remote: Remote, ssh: SshRunner = sshCapture): Promise<string> {
+export async function probeRemoteBin(
+  remote: Remote,
+  ssh: SshRunner = sshCapture,
+  options: { timeout?: number } = {},
+): Promise<string> {
   if (remote.bin !== undefined) return remote.bin;
-  const out = await ssh(remote, BIN_PROBE);
+  const out = await ssh(remote, BIN_PROBE, options);
   const found = out
     .split("\n")
     .map((line) => line.trim())
@@ -174,11 +186,20 @@ export async function probeRemoteBin(remote: Remote, ssh: SshRunner = sshCapture
 // Probing the same host on every call costs one ssh round trip per command.
 const resolvedBin = new Map<string, string>();
 
-export async function remoteBin(remote: Remote, ssh: SshRunner = sshCapture): Promise<string> {
+/** Drops the cached binary lookups (tests, or after a remote reinstall). */
+export function clearRemoteBinCache(): void {
+  resolvedBin.clear();
+}
+
+export async function remoteBin(
+  remote: Remote,
+  ssh: SshRunner = sshCapture,
+  options: { timeout?: number } = {},
+): Promise<string> {
   if (remote.bin !== undefined) return remote.bin;
   const cached = resolvedBin.get(remote.host);
   if (cached !== undefined) return cached;
-  const bin = await probeRemoteBin(remote, ssh);
+  const bin = await probeRemoteBin(remote, ssh, options);
   resolvedBin.set(remote.host, bin);
   return bin;
 }
@@ -225,7 +246,11 @@ export async function remoteJson(
   options: { timeout?: number; ssh?: SshRunner } = {},
 ): Promise<Record<string, unknown>> {
   const ssh = options.ssh ?? sshCapture;
-  const bin = await remoteBin(remote, ssh);
+  const bin = await remoteBin(
+    remote,
+    ssh,
+    options.timeout === undefined ? {} : { timeout: options.timeout },
+  );
   const out = await ssh(remote, remoteCommand({ ...remote, bin }, [...args, "--json"]), options);
   return remotePayload(out, remote.name);
 }
@@ -249,6 +274,7 @@ export async function remoteStream(
     await interactive("ssh", [
       ...SSH_OPTIONS,
       ...(options.tty === true ? ["-t"] : []),
+      "--",
       remote.host,
       command,
     ]);
@@ -272,6 +298,8 @@ export interface RemoteServicePort {
   hostPort?: number | undefined;
   /** The unshifted port the slot's publish replaces, when the remote slots reports it. */
   base?: number | undefined;
+  /** Missing on answers from a remote slots that predates the field; treated as tcp. */
+  protocol?: string | undefined;
   target: number;
 }
 
@@ -291,7 +319,11 @@ export async function remoteContext(
   return (await remoteJson(remote, ["context", slotArg], options)) as unknown as RemoteContext;
 }
 
-/** Published ports of a remote slot, for building a tunnel: service, base and remote port. */
+/**
+ * Published ports of a remote slot, for building a tunnel: service, base and remote
+ * port. Only running services' TCP ports qualify — a stopped service has nothing to
+ * forward to and ssh -L cannot carry UDP anyway.
+ */
 export async function remotePorts(
   remote: Remote,
   slotArg: string,
@@ -304,15 +336,17 @@ export async function remotePorts(
   if (!context.broughtUp) {
     throw new SlotsError(`slot '${slotArg}' is not brought up on '${remote.name}'`, "usage");
   }
-  const ports = context.services.flatMap((service) =>
-    service.ports
-      .filter((port) => port.hostPort !== undefined)
-      .map((port) => ({
-        service: service.name,
-        remotePort: port.hostPort as number,
-        ...(port.base === undefined ? {} : { base: port.base }),
-      })),
-  );
+  const ports = context.services
+    .filter((service) => service.state === "running")
+    .flatMap((service) =>
+      service.ports
+        .filter((port) => port.hostPort !== undefined && (port.protocol ?? "tcp") === "tcp")
+        .map((port) => ({
+          service: service.name,
+          remotePort: port.hostPort as number,
+          ...(port.base === undefined ? {} : { base: port.base }),
+        })),
+    );
   return { context, ports };
 }
 
@@ -322,7 +356,8 @@ export async function verifyRemote(
   ssh: SshRunner = sshCapture,
 ): Promise<{ bin: string; checks: { ok: boolean; detail: string }[] }> {
   await ssh(remote, "true", { timeout: 20_000 });
-  const dirProbe = await ssh(remote, `[ -d ${remoteDir(remote.path)} ] && echo ok`);
+  // `|| echo no` keeps a missing directory a stdout answer instead of exit 1
+  const dirProbe = await ssh(remote, `[ -d ${remoteDir(remote.path)} ] && echo ok || echo no`);
   if (!dirProbe.includes("ok")) {
     throw new SlotsError(
       `remote '${remote.name}': ${remote.path} is not a directory on ${remote.host}`,
@@ -357,7 +392,7 @@ export async function remoteAdd(
   spec: RemoteSpec,
   options: { home?: string; ssh?: SshRunner } = {},
 ): Promise<Remote & { bin: string }> {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) || /^\d+$/.test(name)) {
+  if (!remoteNameSchema.safeParse(name).success) {
     throw new SlotsError(
       `'${name}' is not a valid remote name (use letters, digits, '.', '_' or '-')`,
       "usage",
@@ -376,7 +411,7 @@ export async function remoteAdd(
   }
   const yamlProbe = await ssh(
     remote,
-    `[ -f ${remoteDir(`${remote.path}/slots.yaml`)} ] && echo yes`,
+    `[ -f ${remoteDir(`${remote.path}/slots.yaml`)} ] && echo yes || echo no`,
   );
   if (!yamlProbe.includes("yes")) {
     console.warn(
