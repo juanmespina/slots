@@ -557,6 +557,22 @@ describe("warnings", () => {
     );
   });
 
+  it("names the fix when a missing bind source has a template sibling", async () => {
+    const repo = makeRepo("proj");
+    writeFileSync(path.join(dir, ".env.example"), "API_URL=http://localhost:3000\n");
+    const result = await plan(
+      model({
+        services: {
+          api: {
+            build: { context: repo },
+            volumes: [{ type: "bind", source: path.join(dir, ".env"), target: "/e" }],
+          },
+        },
+      }),
+    );
+    expect(result.warnings.join("\n")).toContain(".env.example exists — copy it");
+  });
+
   it("warns when a bind source reaches the repo through a link", async () => {
     const repo = makeRepo("proj", { "app/x.txt": "x" });
     const link = path.join(dir, "proj-link");
