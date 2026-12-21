@@ -174,6 +174,32 @@ export class ConfigError extends Error {
   override name = "ConfigError";
 }
 
+/**
+ * The stand-in config for remote-only calls from a folder with no slots.yaml:
+ * `--remote` commands read only `remotes`, `slotsDir` and `name` (the namespace
+ * of tunnel and focus records), so defaults under the fixed "remote" namespace
+ * suffice — and every remote-only call sees the same records regardless of cwd.
+ */
+export function remoteFallbackConfig(home: string = homedir()): Config {
+  return {
+    file: "",
+    name: "remote",
+    composeFiles: [],
+    profiles: [],
+    envFiles: [],
+    waitTimeoutSeconds: 120,
+    rewriteComposePorts: false,
+    maxSlots: 3,
+    portStep: 100,
+    slotsDir: path.join(home, ".slots"),
+    repos: [],
+    hooks: { onUp: [], onDown: [] },
+    services: {},
+    volumes: { copy: [] },
+    remotes: {},
+  };
+}
+
 export function expandHome(p: string, home: string): string {
   if (p === "~") return home;
   if (p.startsWith("~/") || p.startsWith("~\\")) return path.join(home, p.slice(2));

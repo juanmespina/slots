@@ -243,6 +243,18 @@ describe("remote arguments", () => {
     expect(result.code).toBe(2);
     expect(result.stderr).toContain("no remote slot tunnel matches");
   });
+
+  it("remote-only calls work from a folder with no slots.yaml", async () => {
+    const empty = path.join(dir, "elsewhere");
+    mkdirSync(empty);
+    const result = await runRaw(empty, "reconnect");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("no remote slot tunnels recorded");
+
+    const routed = await runRaw(empty, "down", "1", "--remote", "ghost");
+    expect(routed.code).toBe(2);
+    expect(routed.stderr).toContain("unknown remote 'ghost'");
+  });
 });
 
 describe("init arguments", () => {

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ConfigError, expandHome, loadConfig } from "../src/config.ts";
+import { ConfigError, expandHome, loadConfig, remoteFallbackConfig } from "../src/config.ts";
 
 let dir: string;
 const home = path.join(tmpdir(), "slots-fake-home");
@@ -335,5 +335,15 @@ describe("repo commands", () => {
   it("records the absolute path of the loaded file", () => {
     const file = writeConfig(minimal);
     expect(loadConfig(file, home).file).toBe(file);
+  });
+});
+
+describe("remoteFallbackConfig", () => {
+  it("namespaces records under ~/.slots/remote for remote-only calls", () => {
+    const config = remoteFallbackConfig(home);
+    expect(config.name).toBe("remote");
+    expect(config.slotsDir).toBe(path.join(home, ".slots"));
+    expect(config.repos).toEqual([]);
+    expect(config.remotes).toEqual({});
   });
 });

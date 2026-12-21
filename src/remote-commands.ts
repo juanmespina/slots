@@ -6,7 +6,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { isSlotNumber } from "./alias.ts";
 import { resolveTarget, type PortInfo, type SlotInfo, SlotsError } from "./commands.ts";
-import type { Config } from "./config.ts";
+import { ConfigError, type Config } from "./config.ts";
 import { focusedTarget, focusRemote, releaseFocus, type Forward } from "./focus.ts";
 import {
   namedRemotes,
@@ -524,9 +524,12 @@ export async function tryRemoteRoute(
     }
     return await remoteRoute(target.config, arg, deps);
   } catch (error) {
-    if (!(error instanceof SlotsError) || !error.message.startsWith("unknown alias")) {
-      throw error;
-    }
+    // nothing local answered: an unknown alias, or no slots.yaml at all (a
+    // remote-only caller) — the remote tunnels get the last word
+    const unresolved =
+      (error instanceof SlotsError && error.message.startsWith("unknown alias")) ||
+      (error instanceof ConfigError && error.message.startsWith("config file not found"));
+    if (!unresolved) throw error;
     return await remoteRoute(await env.configFor(), arg, deps);
   }
 }

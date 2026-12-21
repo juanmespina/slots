@@ -20,7 +20,7 @@ import {
   type SlotInfo,
   SlotsError,
 } from "./commands.ts";
-import { ConfigError, loadConfig, type Config } from "./config.ts";
+import { ConfigError, loadConfig, remoteFallbackConfig, type Config } from "./config.ts";
 import type { ErrorCode } from "./errors.ts";
 import { focus, focusOff } from "./focus.ts";
 import { init } from "./init.ts";
@@ -353,15 +353,16 @@ async function main(): Promise<void> {
   }
 
   if (command === "reconnect") {
-    const config = await configFor(process.cwd(), values.config);
+    const config = await configForRemote(process.cwd(), values.config);
     return reconnectCommand(config, slotArg, values.remote, jsonRequested);
   }
 
   if (command === "ls") {
-    const config = await configFor(process.cwd(), values.config);
     if (values.remote !== undefined) {
+      const config = await configForRemote(process.cwd(), values.config);
       return remoteLs(await resolveRemote(values.remote, config), config, jsonRequested);
     }
+    const config = await configFor(process.cwd(), values.config);
     const context = { config };
     const slots: SlotInfo[] = [];
     await ls(context, slots);
@@ -373,7 +374,7 @@ async function main(): Promise<void> {
 
   // an explicit --remote bypasses every local slot lookup
   if (values.remote !== undefined) {
-    const config = await configFor(process.cwd(), values.config);
+    const config = await configForRemote(process.cwd(), values.config);
     const remote = await resolveRemote(values.remote, config);
     return remoteDispatch(command, remote, config, {
       slotArg,
@@ -411,7 +412,7 @@ async function main(): Promise<void> {
   const routeEnv = {
     cwd: process.cwd(),
     configFile: values.config,
-    configFor: () => configFor(process.cwd(), values.config),
+    configFor: () => configForRemote(process.cwd(), values.config),
   };
 
   if (command === "up") {
@@ -603,6 +604,20 @@ async function configFor(cwd: string, configFile: string | undefined) {
     return loadConfig(path.join(cwd, "slots.yaml"));
   }
   return loadConfig("slots.yaml");
+}
+
+// A --remote call may run from a folder with no slots.yaml at all: "not found"
+// falls back to the shared remote namespace, while a present-but-broken file
+// still reports its own error.
+async function configForRemote(cwd: string, configFile: string | undefined): Promise<Config> {
+  try {
+    return await configFor(cwd, configFile);
+  } catch (error) {
+    if (error instanceof ConfigError && error.message.startsWith("config file not found")) {
+      return remoteFallbackConfig();
+    }
+    throw error;
+  }
 }
 
 /** `slots remote <add|ls|rm|check>` — manage the named remotes in ~/.slots/remotes.json. */

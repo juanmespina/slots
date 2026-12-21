@@ -323,6 +323,27 @@ describe("tryRemoteRoute", () => {
     const { deps } = fakeDeps({ listTunnels });
     await expect(tryRemoteRoute(env(), "2", deps)).rejects.toThrow(/pass --remote/);
   });
+
+  it("routes to the remote when there is no slots.yaml at all", async () => {
+    // a remote-only caller in a folder without a config: resolveTarget fails on
+    // the missing file, so the remote tunnels still get their say
+    seedTunnel("box", 2, "remote-task");
+    const { deps } = fakeDeps({ listTunnels });
+    const found = await tryRemoteRoute(
+      { ...env(), configFile: path.join(dir, "missing.yaml") },
+      "remote-task",
+      deps,
+    );
+    expect(found?.name).toBe("box");
+  });
+
+  it("still reports a broken slots.yaml instead of routing", async () => {
+    writeFileSync(path.join(dir, "broken.yaml"), "name: [unclosed\n");
+    const { deps } = fakeDeps({ listTunnels });
+    await expect(
+      tryRemoteRoute({ ...env(), configFile: path.join(dir, "broken.yaml") }, "x", deps),
+    ).rejects.toThrow(/invalid YAML/);
+  });
 });
 
 describe("remoteSlotInfos", () => {
