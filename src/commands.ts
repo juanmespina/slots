@@ -39,9 +39,11 @@ import {
 import {
   BAKE_ENTITLEMENTS_OFF,
   compose,
+  composePullNeedsSshWorkaround,
   containerPorts,
   declaredComposeServices,
   mainComposeModel,
+  pullModelImages,
   readSlotModel,
   serviceDetails,
   serviceStates,
@@ -645,6 +647,11 @@ async function upUnlocked(
       await seedVolumes(slotPaths.project, slotModel, config.volumes, model.name);
     }
     try {
+      // on a Windows host reached over ssh, compose's credential helper cannot
+      // resolve registry auth; `docker pull` works, so the images come in first
+      if (composePullNeedsSshWorkaround(process.platform, process.env)) {
+        await pullModelImages(slotModel, starting);
+      }
       // bake refuses paths it was not granted (a dockerfile outside the build context);
       // slots.yaml is trusted input, so the entitlement check is disabled for those builds
       const bakeOff = buildReadAllowances(slotModel).length > 0;

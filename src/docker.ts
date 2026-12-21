@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import type { ComposeModel } from "./compose.ts";
+import { asObject, type ComposeModel } from "./compose.ts";
 import type { Config } from "./config.ts";
 import { SlotsError } from "./errors.ts";
 import { capture } from "./process.ts";
@@ -37,6 +37,47 @@ export function compose(
       ...args,
     ],
   ];
+}
+
+/**
+ * Docker Desktop's compose build resolves registry credentials through
+ * docker-credential-desktop, which needs the interactive logon session a
+ * Windows ssh login does not have: `compose up` dies pulling with "a specified
+ * logon session does not exist". `docker pull` talks to the engine instead and
+ * works over ssh, so pre-pulling gets the images in.
+ */
+export function composePullNeedsSshWorkaround(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  return platform === "win32" && env.SSH_CONNECTION !== undefined;
+}
+
+/**
+ * `docker pull` every `image:` of the services in scope that have no `build:` —
+ * a compose up on a Windows ssh session then finds them cached and never hits
+ * the credential helper. A failed pull only warns; compose reports its own
+ * error for an image it still cannot get.
+ */
+export async function pullModelImages(
+  model: ComposeModel,
+  only: ReadonlySet<string> | null,
+  pull: (image: string) => Promise<unknown> = (image) => capture("docker", ["pull", image]),
+): Promise<void> {
+  const images = new Set(
+    Object.entries(model.services).flatMap(([name, entry]) => {
+      const service = asObject(entry);
+      if (service === null || (only !== null && !only.has(name))) return [];
+      return service.build === undefined && typeof service.image === "string"
+        ? [service.image]
+        : [];
+    }),
+  );
+  for (const image of images) {
+    await pull(image).catch((error: unknown) => {
+      console.warn(`could not pull ${image}: ${(error as Error).message}`);
+    });
+  }
 }
 
 export async function composeModel(composeFile: string): Promise<ComposeModel> {
