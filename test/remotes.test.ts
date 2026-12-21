@@ -52,7 +52,7 @@ function fakeSsh(replies: Record<string, string> = {}): {
     }
     if (command.includes("-d ")) return "ok\n"; // `&& echo ok || echo no` probe
     if (command.includes("-f ")) return "yes\n"; // slots.yaml probe
-    if (command.includes("doctor --json")) return JSON.stringify({ ok: true, checks: [] });
+    if (command.includes("doctor")) return JSON.stringify({ ok: true, checks: [] });
     if (command === "true") return "";
     return "";
   };
@@ -199,20 +199,25 @@ describe("remoteAdd / remoteRemove", () => {
   it("verifies, resolves the binary and saves the entry", async () => {
     const { ssh, commands } = fakeSsh({
       "command -v slots": "/home/u/.local/bin/slots\n",
-      "doctor --json": JSON.stringify({ ok: true, checks: [{ ok: true, detail: "docker" }] }),
+      doctor: JSON.stringify({ ok: true, checks: [{ ok: true, detail: "docker" }] }),
     });
     const added = await remoteAdd("mine", { host: "h", path: "/proj" }, { home, ssh });
 
     expect(added.bin).toBe("/home/u/.local/bin/slots");
     expect(commands.some((c) => c === "true")).toBe(true);
-    expect(commands.some((c) => c.includes("doctor --json"))).toBe(true);
+    // doctor goes through remoteCommand's `cd -- <path> &&` form: a bare
+    // '<bin>' doctor --json gets re-tokenized by Windows OpenSSH and loses the
+    // quotes around a bin path containing spaces ("C:\Program Files\...")
+    expect(commands.some((c) => c.startsWith("cd --") && c.endsWith("'doctor' '--json'"))).toBe(
+      true,
+    );
     const saved = JSON.parse(readFileSync(path.join(home, ".slots", "remotes.json"), "utf8"));
     expect(saved.mine).toEqual({ host: "h", path: "/proj", bin: "/home/u/.local/bin/slots" });
   });
 
   it("refuses to save when the remote doctor reports failures", async () => {
     const { ssh } = fakeSsh({
-      "doctor --json": JSON.stringify({
+      doctor: JSON.stringify({
         ok: false,
         checks: [{ ok: false, detail: "docker: not installed" }],
       }),
@@ -362,7 +367,7 @@ describe("probing and invoking", () => {
   it("verifyRemote runs the dir probe, bin probe and remote doctor in order", async () => {
     const { ssh, commands } = fakeSsh({
       "command -v slots": "/opt/slots\n",
-      "doctor --json": JSON.stringify({ ok: true, checks: [{ ok: true, detail: "git" }] }),
+      doctor: JSON.stringify({ ok: true, checks: [{ ok: true, detail: "git" }] }),
     });
     const result = await verifyRemote(remote({ name: "v1", host: "h-v1", path: "/p" }), ssh);
     expect(result.bin).toBe("/opt/slots");

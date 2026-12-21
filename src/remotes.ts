@@ -365,8 +365,10 @@ export async function verifyRemote(
   }
   const bin = await probeRemoteBin(remote, ssh);
   // doctor emits {ok:false, checks:[...]} when a check fails — the strict remotePayload
-  // gate would throw and hide which check it was, so the payload is parsed tolerantly
-  const out = await ssh(remote, `${posixQuote(bin)} doctor --json`);
+  // gate would throw and hide which check it was, so the payload is parsed tolerantly.
+  // remoteCommand's `cd -- <path> &&` prefix also keeps Windows OpenSSH from tokenizing
+  // the call: a "simple" command loses the quotes around a bin path containing spaces.
+  const out = await ssh(remote, remoteCommand({ ...remote, bin }, ["doctor", "--json"]));
   let payload: { ok?: unknown; message?: unknown; checks?: unknown };
   try {
     payload = JSON.parse(out.trim());
