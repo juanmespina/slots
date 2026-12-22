@@ -56,6 +56,28 @@ const duration = z
   .regex(/^[1-9]\d*[smh]$/, "must look like 120s, 5m or 1h")
   .default("120s");
 
+// A remote name names files under <slotsDir>/<name>/tunnels/, so it must stay a plain
+// identifier — path separators and `..` would escape that folder, and an all-digit
+// name would collide with slot numbers.
+export const remoteNameSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, "use letters, digits, '.', '_' or '-'")
+  .refine((name) => !/^\d+$/.test(name), "an all-digit name clashes with slot numbers");
+
+// One entry of `remotes:` in slots.yaml or ~/.slots/remotes.json: `host` is anything
+// ssh understands (a hostname, user@host or an ~/.ssh/config alias), `path` the remote
+// project folder (leading ~ expands on the remote), `bin` the slots binary there.
+// A host starting with '-' would parse as an ssh option; it is rejected outright even
+// though `--` is passed too, because `ssh host` tolerates no other way to say it.
+export const remoteSpecSchema = z.strictObject({
+  host: z
+    .string()
+    .min(1)
+    .refine((host) => !host.startsWith("-"), "must not start with '-'"),
+  path: z.string().min(1),
+  bin: z.string().min(1).optional(),
+});
+
 const configSchema = z.strictObject({
   name: identifier,
   compose: fileOrFiles.optional(),
@@ -88,6 +110,8 @@ const configSchema = z.strictObject({
       }),
     )
     .prefault({}),
+  // named SSH remotes that run slots themselves; merged over ~/.slots/remotes.json
+  remotes: z.record(remoteNameSchema, remoteSpecSchema).prefault({}),
   snapshots: z
     .strictObject({
       source: z.string().min(1).optional(),
@@ -141,10 +165,39 @@ export interface Config {
   >;
   snapshots?: { source?: string | undefined; engine?: "postgres" | undefined; seedOnUp: boolean };
   volumes: { copy: string[] | true; from?: string };
+  remotes: Record<string, RemoteSpec>;
 }
+
+export type RemoteSpec = z.infer<typeof remoteSpecSchema>;
 
 export class ConfigError extends Error {
   override name = "ConfigError";
+}
+
+/**
+ * The stand-in config for remote-only calls from a folder with no slots.yaml:
+ * `--remote` commands read only `remotes`, `slotsDir` and `name` (the namespace
+ * of tunnel and focus records), so defaults under the fixed "remote" namespace
+ * suffice — and every remote-only call sees the same records regardless of cwd.
+ */
+export function remoteFallbackConfig(home: string = homedir()): Config {
+  return {
+    file: "",
+    name: "remote",
+    composeFiles: [],
+    profiles: [],
+    envFiles: [],
+    waitTimeoutSeconds: 120,
+    rewriteComposePorts: false,
+    maxSlots: 3,
+    portStep: 100,
+    slotsDir: path.join(home, ".slots"),
+    repos: [],
+    hooks: { onUp: [], onDown: [] },
+    services: {},
+    volumes: { copy: [] },
+    remotes: {},
+  };
 }
 
 export function expandHome(p: string, home: string): string {
@@ -267,5 +320,6 @@ export function loadConfig(file: string, home: string = homedir()): Config {
       copy: data.volumes.copy,
       ...(data.volumes.from === undefined ? {} : { from: data.volumes.from }),
     },
+    remotes: data.remotes,
   };
 }

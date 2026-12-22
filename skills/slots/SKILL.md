@@ -1,6 +1,6 @@
 ---
 name: slots
-description: Work on a task inside an isolated `slots` copy of a Docker Compose project. Use when the user asks to run, test, debug or verify code in a slot — each slot is its own git clone, containers, volumes and ports. Covers `slots up <task>`, `slots context`, `slots exec`, `slots logs`, `slots focus`, `slots reset` and `slots down`.
+description: Work on a task inside an isolated `slots` copy of a Docker Compose project — locally or on a configured SSH remote. Use when the user asks to run, test, debug or verify code in a slot — each slot is its own git clone, containers, volumes and ports. Covers `slots up <task>`, `slots context`, `slots exec`, `slots logs`, `slots focus`, `slots reset`, `slots down`, `slots remote` and `slots reconnect`.
 license: Apache-2.0
 compatibility: Requires the `slots` CLI (Node >= 24), Git and Docker with Compose v2 on PATH.
 ---
@@ -55,21 +55,35 @@ You never touch the user's original checkouts or their `docker-compose.yml`.
    project's original ports and forwards them to the slot; `slots focus --off` releases
    them.
 
-7. **Verify and report.** `slots ls --json` lists every slot with alias, focused flag,
-   Compose project, per-service `state`/`health`, ports and live `memoryBytes`.
-   `slots doctor --json` reports prerequisites plus RAM/disk headroom. When you finish,
-   answer with a structured receipt: task alias, slot, status, URLs exercised, commands
-   run (`exec`/`logs`), and what still does not work.
+7. **Verify and report.** `slots ls --json` lists every slot — local and remote — with
+   alias, focused flag, Compose project, per-service `state`/`health`, ports and live
+   `memoryBytes`. `slots doctor --json` reports prerequisites plus RAM/disk headroom.
+   When you finish, answer with a structured receipt: task alias, slot, status, URLs
+   exercised, commands run (`exec`/`logs`), and what still does not work.
+
+## Remote slots
+
+When remotes are configured (`slots remote ls`), a slot may live on another machine.
+`--remote <name>` runs `up`, `down`, `stop`, `start`, `context`, `logs`, `exec`,
+`reset`, `focus`, `reconnect`, `ls` and `doctor` there; `slots up <task> --remote box`
+also opens the managed `ssh -N -L` tunnel that brings the remote slot's ports to
+`localhost`. Slot commands without `--remote` still find a remote slot through its
+recorded tunnel when no local alias or slot matches, so `slots logs my-task` works
+wherever the slot lives. After a laptop sleep or network drop, run `slots reconnect`
+to reopen dead tunnels. To set a remote up, `slots remote add <name> <ssh-host>
+<remote-path>` verifies ssh and the remote `slots` install and saves it in
+`~/.slots/remotes.json` — a `remotes:` map in `slots.yaml` declares project remotes.
 
 ## Machine contract
 
-- `--json` on `up`, `down`, `ls`, `context`, `doctor`: clean JSON on stdout, all
-  diagnostics on stderr.
+- `--json` on `up`, `down`, `ls`, `context`, `doctor`, `remote`, `reconnect`: clean
+  JSON on stdout, all diagnostics on stderr.
 - Errors print `{"ok":false,"code":"...","message":"..."}` on stdout. Exit codes:
   0 ok, 1 general, 2 usage or config, 3 slot busy/locked, 4 a safety check refused
   (lost-work guard on `down`, busy ports, or the resource floor on `up`).
 - Never run `slots down --force` without explicit user permission — it discards
-  uncommitted and unpushed work. Prefer `slots reset`, `slots stop`, or asking the user.
+  uncommitted and unpushed work, on the remote too. Prefer `slots reset`, `slots stop`,
+  or asking the user.
 
 ## Rules
 

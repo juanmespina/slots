@@ -477,11 +477,17 @@ export async function planInit(options: {
     );
   }
 
-  const warnings = missing.map(
-    (source) =>
+  const warnings = missing.map((source) => {
+    // a sibling template (`.env` ships as `.env.example`) names the usual fix
+    const template = [".example", ".sample", ".template"]
+      .map((suffix) => source + suffix)
+      .find((candidate) => existsSync(candidate));
+    const hint = template === undefined ? "" : `; ${path.basename(template)} exists — copy it`;
+    return (
       `${source} does not exist (a build context or bind mount source); ` +
-      "'slots up' fails on missing paths",
-  );
+      `'slots up' fails on missing paths${hint}`
+    );
+  });
   // `up` rewrites contexts and binds by the spelling the resolved model reports, while
   // discovery compares canonical paths: a link or 8.3 spelling looks isolated to `init`
   // but keeps pointing at the main checkout in every slot

@@ -23,7 +23,7 @@ import {
   setEnvValues,
   valuePortReferences,
 } from "./env.ts";
-import { focusedSlot, releaseFocus } from "./focus.ts";
+import { focusedSlot, recordedStep, releaseFocus } from "./focus.ts";
 import { assertResources, ensurePrerequisites, formatBytes, slotMemoryBytes } from "./preflight.ts";
 import { capture, interactive, shell, shellQuote, stream } from "./process.ts";
 import { lookupFolder, registerFolders, unregisterSlot } from "./registry.ts";
@@ -39,9 +39,11 @@ import {
 import {
   BAKE_ENTITLEMENTS_OFF,
   compose,
+  composePullNeedsSshWorkaround,
   containerPorts,
   declaredComposeServices,
   mainComposeModel,
+  pullModelImages,
   readSlotModel,
   serviceDetails,
   serviceStates,
@@ -293,6 +295,12 @@ export interface PortInfo {
   service: string;
   /** Host port the slot publishes; undefined while an ephemeral port is unassigned. */
   host?: number | undefined;
+  /** The unshifted port the slot's publish replaces (the canonical port `focus` binds). */
+  base?: number | undefined;
+  /** For a remote slot with a live tunnel: the local port its host port is reached on. */
+  localPort?: number | undefined;
+  /** Transport protocol ("tcp" or "udp"); omitted by older remotes (treated as tcp). */
+  protocol?: string | undefined;
   target: number;
 }
 
@@ -302,18 +310,29 @@ export function portInfos(
   only: Set<string> | null,
   assigned: ReadonlyMap<string, ReadonlyMap<string, number>>,
 ): PortInfo[] {
+  // base is recovered from the slot's own x-slots record (slot + portStep it was
+  // written with), not from the current slots.yaml
+  const meta = asObject(model["x-slots"]);
+  const slot = typeof meta?.slot === "number" ? meta.slot : undefined;
+  const step = typeof meta?.portStep === "number" ? meta.portStep : undefined;
   const ports: PortInfo[] = [];
   for (const [name, service] of Object.entries(model.services)) {
     if (only && !only.has(name)) continue;
     for (const port of servicePorts(service)) {
       if (!port.published) continue;
-      const host = isEphemeralPort(port.published)
-        ? assignedPort(assigned, name, port)
-        : Number(port.published);
+      const ephemeral = isEphemeralPort(port.published);
+      const host = ephemeral ? assignedPort(assigned, name, port) : Number(port.published);
+      const base =
+        !ephemeral && slot !== undefined && step !== undefined
+          ? Number(port.published) - slot * step
+          : undefined;
+      const protocol = typeof port.protocol === "string" ? port.protocol : "tcp";
       ports.push({
         service: name,
         target: Number(port.target),
+        protocol,
         ...(host === undefined ? {} : { host }),
+        ...(base === undefined || base <= 0 ? {} : { base }),
       });
     }
   }
@@ -628,6 +647,11 @@ async function upUnlocked(
       await seedVolumes(slotPaths.project, slotModel, config.volumes, model.name);
     }
     try {
+      // on a Windows host reached over ssh, compose's credential helper cannot
+      // resolve registry auth; `docker pull` works, so the images come in first
+      if (composePullNeedsSshWorkaround(process.platform, process.env)) {
+        await pullModelImages(slotModel, starting);
+      }
       // bake refuses paths it was not granted (a dockerfile outside the build context);
       // slots.yaml is trusted input, so the entitlement check is disabled for those builds
       const bakeOff = buildReadAllowances(slotModel).length > 0;
@@ -1378,6 +1402,10 @@ export interface SlotInfo {
   slot: number;
   alias?: string | undefined;
   focused: boolean;
+  /** Remote name for a slot living on an SSH remote (absent for local slots). */
+  host?: string | undefined;
+  /** Local tunnel state of a remote slot; absent when no tunnel was ever recorded. */
+  tunnel?: "connected" | "disconnected" | undefined;
   project: string;
   composeFile: string;
   status: string;
@@ -1593,7 +1621,13 @@ export interface ContextInfo {
     name: string;
     state: string;
     health?: string | undefined;
-    ports: { host: string; hostPort?: number | undefined; target: number }[];
+    ports: {
+      host: string;
+      hostPort?: number | undefined;
+      base?: number | undefined;
+      protocol?: string | undefined;
+      target: number;
+    }[];
   }[];
   logs: string;
   commands: { repo: string; dir: string | undefined; name: string; command: string }[];
@@ -1639,6 +1673,9 @@ export async function showContext(config: Config, slot: number): Promise<Context
 
   const details = await serviceDetails(slotPaths.project);
   const assigned = await assignedPorts(slotPaths.project, model, null);
+  // the base port (what focus binds, what a remote tunnel maps) comes from the portStep
+  // the slot was written with, read back from its generated model
+  const step = recordedStep(model, config.portStep);
   console.log("services:");
   for (const [name, service] of Object.entries(model.services)) {
     const detail = details.get(name);
@@ -1654,13 +1691,16 @@ export async function showContext(config: Config, slot: number): Promise<Context
     for (const port of servicePorts(service)) {
       let host = "not published";
       if (port.published) {
-        const bound = isEphemeralPort(port.published)
-          ? assignedPort(assigned, name, port)
-          : Number(port.published);
+        const ephemeral = isEphemeralPort(port.published);
+        const bound = ephemeral ? assignedPort(assigned, name, port) : Number(port.published);
+        const base = !ephemeral && bound !== undefined ? bound - slot * step : undefined;
+        const protocol = typeof port.protocol === "string" ? port.protocol : "tcp";
         host = bound === undefined ? "not assigned yet" : `localhost:${bound}`;
         entry.ports.push({
           host,
           hostPort: bound,
+          ...(base === undefined || base <= 0 ? {} : { base }),
+          protocol,
           target: Number(port.target),
         });
       }

@@ -20,17 +20,20 @@ import { assertSlot, paths, writePrivateFile, type CommandContext } from "./stat
 
 const READY_TIMEOUT_MS = 10_000;
 const DEAD_TIMEOUT_MS = 3_000;
+const DOCKER_PS_TIMEOUT_MS = 5_000;
 
 interface FocusRecord {
   pid: number;
   /** Start-time token from processStartTime when the worker was spawned. */
   started: string | null;
   slot: number;
+  /** Set when the focused slot lives on an SSH remote (focus.json stays local). */
+  remote?: string;
   /** Required binds of the worker, so stopping can wait for the ports to free. */
   binds?: { host: string; port: number; ipv6Only?: boolean }[];
 }
 
-interface Forward {
+export interface Forward {
   service: string;
   protocol: string;
   hostIp: string | null;
@@ -38,11 +41,13 @@ interface Forward {
   base: number;
   /** The port slot N publishes, where connections are forwarded. */
   target: number;
+  /** For a remote forward: the port on the remote host, for display only. */
+  remotePort?: number;
 }
 
 // the slot and portStep a generated model was written with (x-slots extension field);
 // recovering the base port needs the portStep that shifted it, not today's slots.yaml
-function recordedStep(model: ComposeModel, fallback: number): number {
+export function recordedStep(model: ComposeModel, fallback: number): number {
   const meta = asObject(model["x-slots"]);
   return typeof meta?.portStep === "number" ? meta.portStep : fallback;
 }
@@ -76,6 +81,7 @@ export async function readFocusRecord(file: string): Promise<FocusRecord | null>
       pid: data.pid,
       started: typeof data.started === "string" ? data.started : null,
       slot: data.slot,
+      ...(typeof data.remote === "string" ? { remote: data.remote } : {}),
       ...(binds === undefined ? {} : { binds }),
     };
   } catch {
@@ -280,7 +286,9 @@ async function focusUnlocked({ config }: CommandContext, slot: number): Promise<
   // base port would fail the whole focus for ports that have nothing to reach anyway.
   // An empty ps (project never created, or the query failed) keeps every declared
   // forward — the binds then just have no listener behind them.
-  const states = await serviceStates(slotPaths.project).catch(() => new Map<string, string>());
+  const states = await serviceStates(slotPaths.project, { timeout: DOCKER_PS_TIMEOUT_MS }).catch(
+    () => new Map<string, string>(),
+  );
   const running =
     states.size > 0
       ? new Set([...states].filter(([, s]) => s === "running").map(([n]) => n))
@@ -307,7 +315,19 @@ async function focusUnlocked({ config }: CommandContext, slot: number): Promise<
         : `service '${entry.service}' is not running; its port ${entry.port} is not focused`,
     );
   }
+  await startFocus(config, slot, undefined, forwards);
+}
 
+/**
+ * Shared tail of focus/focusRemote: replace any running worker, record it, print the
+ * forwards. `remote` marks the record so a remote focus never counts as a local slot's.
+ */
+async function startFocus(
+  config: Config,
+  slot: number,
+  remote: string | undefined,
+  forwards: Forward[],
+): Promise<void> {
   await mkdir(path.dirname(focusFile(config)), { recursive: true });
   const previous = await stopFocus(config);
   if (previous === "unverified") {
@@ -337,6 +357,7 @@ async function focusUnlocked({ config }: CommandContext, slot: number): Promise<
       pid,
       started,
       slot,
+      ...(remote === undefined ? {} : { remote }),
       // stopFocus waits on these: a killed worker releases its binds a beat after it dies
       binds: specForwards(forwards).flatMap((forward) =>
         forward.binds.filter((bind) => !bind.optional),
@@ -344,9 +365,10 @@ async function focusUnlocked({ config }: CommandContext, slot: number): Promise<
     } satisfies FocusRecord) + "\n",
   );
 
-  console.log(`slot ${slot} is focused:`);
-  for (const { service, base, target } of forwards) {
-    console.log(`  ${service}: http://localhost:${base} -> ${target}`);
+  console.log(`slot ${slot}${remote === undefined ? "" : ` on '${remote}'`} is focused:`);
+  for (const { service, base, target, remotePort } of forwards) {
+    const dest = remote === undefined ? String(target) : `${remote}:${remotePort ?? target}`;
+    console.log(`  ${service}: http://localhost:${base} -> ${dest}`);
   }
 }
 
@@ -372,7 +394,9 @@ async function focusOffUnlocked({ config }: CommandContext): Promise<void> {
   if (record === null) {
     console.log("no slot is focused");
   } else {
-    console.log(`released focus on slot ${record.slot}`);
+    console.log(
+      `released focus on slot ${record.slot}${record.remote === undefined ? "" : ` on '${record.remote}'`}`,
+    );
   }
 }
 
@@ -381,9 +405,32 @@ export async function focusOff(context: CommandContext): Promise<void> {
   await withLockFile(context.config, "focus", () => focusOffUnlocked(context));
 }
 
-async function releaseFocusUnlocked(config: Config, slot: number): Promise<void> {
+/**
+ * `slots focus <slot|alias> --remote <name>`: the forwards' `base` ports are bound
+ * locally and `target` is the tunnel's 127.0.0.1 port for each remote published port.
+ * No assertSlot: the remote's maxSlots decides what a legal slot number is.
+ */
+export async function focusRemote(
+  context: CommandContext,
+  remote: string,
+  slot: number,
+  forwards: Forward[],
+): Promise<void> {
+  if (forwards.length === 0) {
+    throw new SlotsError(`slot ${slot} on '${remote}' has no canonical port to focus`);
+  }
+  await withLockFile(context.config, "focus", () =>
+    startFocus(context.config, slot, remote, forwards),
+  );
+}
+
+async function releaseFocusUnlocked(
+  config: Config,
+  slot: number,
+  remote: string | undefined,
+): Promise<void> {
   const record = await readFocusRecord(focusFile(config));
-  if (record?.slot !== slot) return;
+  if (record?.slot !== slot || record.remote !== remote) return;
   const stopped = await stopFocus(config);
   if (stopped === "unverified") {
     console.warn(
@@ -391,19 +438,28 @@ async function releaseFocusUnlocked(config: Config, slot: number): Promise<void>
         "time cannot be verified; leaving it running",
     );
   } else if (stopped === "stopped") {
-    console.log(`released focus on slot ${slot}`);
+    console.log(`released focus on slot ${slot}${remote === undefined ? "" : ` on '${remote}'`}`);
   }
 }
 
 /** `slots down` calls this so removing the focused slot also releases its ports. */
-export async function releaseFocus(config: Config, slot: number): Promise<void> {
-  await withLockFile(config, "focus", () => releaseFocusUnlocked(config, slot));
+export async function releaseFocus(config: Config, slot: number, remote?: string): Promise<void> {
+  await withLockFile(config, "focus", () => releaseFocusUnlocked(config, slot, remote));
+}
+
+/** The verified focus record's target; for `slots ls`/`context` and remote `down`. */
+export async function focusedTarget(
+  config: Config,
+): Promise<{ slot: number; remote?: string } | null> {
+  const record = await readFocusRecord(focusFile(config));
+  if (record === null || !isProcessAlive(record.pid)) return null;
+  const started = await processStartTime(record.pid);
+  if (started === null || started !== record.started) return null;
+  return { slot: record.slot, ...(record.remote === undefined ? {} : { remote: record.remote }) };
 }
 
 /** The slot whose focus worker is verifiably running, for `slots ls`; null otherwise. */
 export async function focusedSlot(config: Config): Promise<number | null> {
-  const record = await readFocusRecord(focusFile(config));
-  if (record === null || !isProcessAlive(record.pid)) return null;
-  const started = await processStartTime(record.pid);
-  return started !== null && started === record.started ? record.slot : null;
+  const target = await focusedTarget(config);
+  return target !== null && target.remote === undefined ? target.slot : null;
 }

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ConfigError, expandHome, loadConfig } from "../src/config.ts";
+import { ConfigError, expandHome, loadConfig, remoteFallbackConfig } from "../src/config.ts";
 
 let dir: string;
 const home = path.join(tmpdir(), "slots-fake-home");
@@ -274,6 +274,32 @@ hooks: { onUp: ["echo {slot}"] }
     expect(() => loadConfig(file, home)).toThrow(/repos\.1\.name: duplicate/);
   });
 
+  it("parses a remotes map with host, path and optional bin", () => {
+    const config = loadConfig(
+      writeConfig(
+        minimal +
+          "remotes:\n" +
+          "  linuxbox: { host: dev@192.168.1.20, path: ~/work/app }\n" +
+          "  tailbox: { host: tailnet-box, path: /srv/app, bin: /home/me/bin/slots }\n",
+      ),
+      home,
+    );
+    expect(config.remotes).toEqual({
+      linuxbox: { host: "dev@192.168.1.20", path: "~/work/app" },
+      tailbox: { host: "tailnet-box", path: "/srv/app", bin: "/home/me/bin/slots" },
+    });
+    // no remotes key at all means an empty map
+    expect(loadConfig(writeConfig(minimal), home).remotes).toEqual({});
+  });
+
+  it("rejects remote entries missing host or path and unknown keys inside them", () => {
+    for (const entry of ["{ path: /p }", "{ host: h }", "{ host: h, path: /p, port: 22 }"]) {
+      expect(() => loadConfig(writeConfig(minimal + `remotes: { box: ${entry} }\n`), home)).toThrow(
+        /remotes/,
+      );
+    }
+  });
+
   it("rejects the removed workspace section as an unknown key", () => {
     const file = writeConfig(minimal + "workspace: { sshPort: 2200 }\n");
     expect(() => loadConfig(file, home)).toThrow(ConfigError);
@@ -309,5 +335,15 @@ describe("repo commands", () => {
   it("records the absolute path of the loaded file", () => {
     const file = writeConfig(minimal);
     expect(loadConfig(file, home).file).toBe(file);
+  });
+});
+
+describe("remoteFallbackConfig", () => {
+  it("namespaces records under ~/.slots/remote for remote-only calls", () => {
+    const config = remoteFallbackConfig(home);
+    expect(config.name).toBe("remote");
+    expect(config.slotsDir).toBe(path.join(home, ".slots"));
+    expect(config.repos).toEqual([]);
+    expect(config.remotes).toEqual({});
   });
 });

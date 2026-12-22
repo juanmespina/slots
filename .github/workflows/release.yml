@@ -62,7 +62,8 @@ jobs:
           # without a token npm uses trusted publishing (OIDC); an exported but empty
           # NODE_AUTH_TOKEN would shadow it, so the auth line is only written when set
           if [ -n "$NPM_TOKEN" ]; then
-            echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > "$HOME/.npmrc"
+            printf '//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n' > "$HOME/.npmrc"
+            trap 'rm -f "$HOME/.npmrc"' EXIT
           fi
           npm publish --provenance "./slots-${TAG#v}.tgz"
       - name: Create the release

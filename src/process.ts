@@ -7,6 +7,8 @@ export class ProcessError extends Error {
     readonly code: number | null,
     readonly stderr: string,
     readonly timedOut = false,
+    /** What the process still wrote to stdout before failing (ssh relays remote JSON on it). */
+    readonly stdout = "",
   ) {
     super(`${command} failed${code === null ? "" : ` (exit ${code})`}: ${stderr.trim()}`);
   }
@@ -35,7 +37,13 @@ export function capture(
         const code = typeof error.code === "number" ? error.code : null;
         const timedOut = error.killed === true && options.timeout !== undefined;
         reject(
-          new ProcessError(`${command} ${args.join(" ")}`, code, stderr || error.message, timedOut),
+          new ProcessError(
+            `${command} ${args.join(" ")}`,
+            code,
+            stderr || error.message,
+            timedOut,
+            stdout,
+          ),
         );
       },
     );

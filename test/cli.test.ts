@@ -8,28 +8,46 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 const cli = path.resolve(import.meta.dirname, "..", "src", "cli.ts");
 let dir: string;
 
-function runIn(
+function runRaw(
   cwd: string | undefined,
   ...args: string[]
-): Promise<{ code: number; stderr: string }> {
+): Promise<{ code: number; stderr: string; stdout: string }> {
+  return runRawWithEnv(cwd, {}, ...args);
+}
+
+function runRawWithEnv(
+  cwd: string | undefined,
+  extraEnv: NodeJS.ProcessEnv,
+  ...args: string[]
+): Promise<{ code: number; stderr: string; stdout: string }> {
   return new Promise((resolve) => {
     execFile(
-      "node",
-      [
-        "--experimental-transform-types",
-        "--disable-warning=ExperimentalWarning",
-        cli,
-        ...args,
-        "--config",
-        path.join(dir, "slots.yaml"),
-      ],
-      { cwd, encoding: "utf8" },
-      (error, _stdout, stderr) => {
-        resolve({ code: error ? (typeof error.code === "number" ? error.code : 1) : 0, stderr });
+      process.execPath,
+      ["--experimental-transform-types", "--disable-warning=ExperimentalWarning", cli, ...args],
+      // an empty fake home keeps `remote`/`ls` from reading the real ~/.slots/remotes.json
+      {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: path.join(dir, "fake-home"),
+          USERPROFILE: path.join(dir, "fake-home"),
+          ...extraEnv,
+        },
+      },
+      (error, stdout, stderr) => {
+        resolve({
+          code: error ? (typeof error.code === "number" ? error.code : 1) : 0,
+          stderr,
+          stdout,
+        });
       },
     );
   });
 }
+
+const runIn = (cwd: string | undefined, ...args: string[]) =>
+  runRaw(cwd, ...args, "--config", path.join(dir, "slots.yaml"));
 
 const run = (...args: string[]) => runIn(undefined, ...args);
 
@@ -150,6 +168,148 @@ describe("push", () => {
     expect(result.stderr).toContain("does not exist; skipping");
     expect(result.stderr).toContain("skipped 1 repo");
     expect(result.stderr).toContain("api");
+  });
+});
+
+describe("remote arguments", () => {
+  it("rejects --remote on commands that do not take it", async () => {
+    const result = await run("push", "1", "--remote", "box");
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("'push' does not take --remote");
+  });
+
+  it("rejects an unknown remote name before any ssh call", async () => {
+    const result = await run("down", "1", "--remote", "ghost");
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("unknown remote 'ghost'");
+  });
+
+  it("doctor rejects --off and unknown options, and allows --config only with --remote", async () => {
+    const off = await runRaw(undefined, "doctor", "--off");
+    expect(off.code).toBe(2);
+    expect(off.stderr).toContain("'doctor' does not take --off");
+
+    const bad = await run("doctor", "--remote", "x", "--tail", "3");
+    expect(bad.code).toBe(2);
+    expect(bad.stderr).toContain("'doctor' does not take --tail");
+
+    const configOnly = await run("doctor");
+    expect(configOnly.code).toBe(2);
+    expect(configOnly.stderr).toContain("'doctor' takes --config only with --remote");
+
+    // --remote + --config passes flag validation and reaches remote lookup
+    const withConfig = await run("doctor", "--remote", "ghost");
+    expect(withConfig.code).toBe(2);
+    expect(withConfig.stderr).toContain("unknown remote 'ghost'");
+  });
+
+  it("'remote' needs a subcommand and 'remote add' needs all three arguments", async () => {
+    const bare = await run("remote");
+    expect(bare.code).toBe(2);
+    expect(bare.stderr).toContain("needs a subcommand");
+
+    const add = await runRaw(undefined, "remote", "add", "box", "host.only");
+    expect(add.code).toBe(2);
+    expect(add.stderr).toContain("needs <name> <ssh-host> <remote-path>");
+  });
+
+  it("'remote' subcommands reject flags they do not accept", async () => {
+    const addConfig = await run("remote", "add", "box", "box.lan", "/p");
+    expect(addConfig.code).toBe(2);
+    expect(addConfig.stderr).toContain("'remote add' does not take --config");
+
+    for (const args of [
+      ["remote", "ls", "--bin", "/b"],
+      ["remote", "rm", "box", "--bin", "/b"],
+      ["remote", "check", "box", "--bin", "/b"],
+    ]) {
+      const result = await run(...args);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(`'remote ${args[1]}' does not take --bin`);
+    }
+  });
+
+  it("'remote ls' reports an empty remote list instead of failing", async () => {
+    const result = await run("remote", "ls");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("No remotes configured");
+  });
+
+  it("'remote rm' on an unknown remote is a usage error", async () => {
+    const result = await run("remote", "rm", "ghost");
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("unknown remote 'ghost'");
+  });
+
+  it("'reconnect' with no recorded tunnels says so and exits 0", async () => {
+    const result = await run("reconnect");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("no remote slot tunnels recorded");
+  });
+
+  it("'reconnect' for an unmatched slot is a usage error", async () => {
+    const result = await run("reconnect", "nothere");
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("no remote slot tunnel matches");
+  });
+
+  it("remote-only calls work from a folder with no slots.yaml", async () => {
+    const empty = path.join(dir, "elsewhere");
+    mkdirSync(empty);
+    const result = await runRaw(empty, "reconnect");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("no remote slot tunnels recorded");
+
+    const routed = await runRaw(empty, "down", "1", "--remote", "ghost");
+    expect(routed.code).toBe(2);
+    expect(routed.stderr).toContain("unknown remote 'ghost'");
+
+    const unfocus = await runRaw(empty, "focus", "--off");
+    expect(unfocus.code).toBe(0);
+    expect(unfocus.stderr).not.toContain("config file not found");
+  });
+
+  it("auto-routed remote commands work from a folder with no slots.yaml", async () => {
+    const empty = path.join(dir, "elsewhere");
+    mkdirSync(empty);
+    const fakeSlotsDir = path.join(dir, "fake-home", ".slots");
+    mkdirSync(path.join(fakeSlotsDir, "remote", "tunnels"), { recursive: true });
+    writeFileSync(
+      path.join(fakeSlotsDir, "remotes.json"),
+      JSON.stringify({ box: { host: "box.lan", path: "/srv/app", bin: "/usr/bin/slots" } }),
+    );
+    writeFileSync(
+      path.join(fakeSlotsDir, "remote", "tunnels", "box-2.json"),
+      JSON.stringify({
+        pid: 4_000_000,
+        started: null,
+        remote: "box",
+        host: "box.lan",
+        slot: 2,
+        alias: "remote-task",
+        mappings: [],
+      }),
+    );
+
+    // empty PATH prevents spawning a real ssh binary while proving routing reached remoteDispatch
+    for (const args of [
+      ["logs", "remote-task"],
+      ["exec", "remote-task", "api", "sh"],
+      ["down", "remote-task"],
+    ]) {
+      const result = await runRawWithEnv(empty, { PATH: "", Path: "" }, ...args);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("ssh is not on PATH");
+      expect(result.stderr).not.toContain("config file not found");
+    }
+  });
+
+  it("reports a missing explicit --config instead of falling back to the remote namespace", async () => {
+    const empty = path.join(dir, "elsewhere");
+    mkdirSync(empty);
+    const result = await runRaw(empty, "reconnect", "--config", path.join(dir, "missing.yaml"));
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("config file not found");
   });
 });
 
