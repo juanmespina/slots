@@ -525,10 +525,12 @@ export async function tryRemoteRoute(
     return await remoteRoute(target.config, arg, deps);
   } catch (error) {
     // nothing local answered: an unknown alias, or no slots.yaml at all (a
-    // remote-only caller) — the remote tunnels get the last word
+    // remote-only caller without an explicit --config) — the remote tunnels get the last word
     const unresolved =
       (error instanceof SlotsError && error.message.startsWith("unknown alias")) ||
-      (error instanceof ConfigError && error.message.startsWith("config file not found"));
+      (env.configFile === undefined &&
+        error instanceof ConfigError &&
+        error.message.startsWith("config file not found"));
     if (!unresolved) throw error;
     return await remoteRoute(await env.configFor(), arg, deps);
   }

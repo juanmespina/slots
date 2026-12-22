@@ -12,9 +12,17 @@ function runRaw(
   cwd: string | undefined,
   ...args: string[]
 ): Promise<{ code: number; stderr: string; stdout: string }> {
+  return runRawWithEnv(cwd, {}, ...args);
+}
+
+function runRawWithEnv(
+  cwd: string | undefined,
+  extraEnv: NodeJS.ProcessEnv,
+  ...args: string[]
+): Promise<{ code: number; stderr: string; stdout: string }> {
   return new Promise((resolve) => {
     execFile(
-      "node",
+      process.execPath,
       ["--experimental-transform-types", "--disable-warning=ExperimentalWarning", cli, ...args],
       // an empty fake home keeps `remote`/`ls` from reading the real ~/.slots/remotes.json
       {
@@ -24,6 +32,7 @@ function runRaw(
           ...process.env,
           HOME: path.join(dir, "fake-home"),
           USERPROFILE: path.join(dir, "fake-home"),
+          ...extraEnv,
         },
       },
       (error, stdout, stderr) => {
@@ -254,6 +263,53 @@ describe("remote arguments", () => {
     const routed = await runRaw(empty, "down", "1", "--remote", "ghost");
     expect(routed.code).toBe(2);
     expect(routed.stderr).toContain("unknown remote 'ghost'");
+
+    const unfocus = await runRaw(empty, "focus", "--off");
+    expect(unfocus.code).toBe(0);
+    expect(unfocus.stderr).not.toContain("config file not found");
+  });
+
+  it("auto-routed remote commands work from a folder with no slots.yaml", async () => {
+    const empty = path.join(dir, "elsewhere");
+    mkdirSync(empty);
+    const fakeSlotsDir = path.join(dir, "fake-home", ".slots");
+    mkdirSync(path.join(fakeSlotsDir, "remote", "tunnels"), { recursive: true });
+    writeFileSync(
+      path.join(fakeSlotsDir, "remotes.json"),
+      JSON.stringify({ box: { host: "box.lan", path: "/srv/app", bin: "/usr/bin/slots" } }),
+    );
+    writeFileSync(
+      path.join(fakeSlotsDir, "remote", "tunnels", "box-2.json"),
+      JSON.stringify({
+        pid: 4_000_000,
+        started: null,
+        remote: "box",
+        host: "box.lan",
+        slot: 2,
+        alias: "remote-task",
+        mappings: [],
+      }),
+    );
+
+    // empty PATH prevents spawning a real ssh binary while proving routing reached remoteDispatch
+    for (const args of [
+      ["logs", "remote-task"],
+      ["exec", "remote-task", "api", "sh"],
+      ["down", "remote-task"],
+    ]) {
+      const result = await runRawWithEnv(empty, { PATH: "", Path: "" }, ...args);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("ssh is not on PATH");
+      expect(result.stderr).not.toContain("config file not found");
+    }
+  });
+
+  it("reports a missing explicit --config instead of falling back to the remote namespace", async () => {
+    const empty = path.join(dir, "elsewhere");
+    mkdirSync(empty);
+    const result = await runRaw(empty, "reconnect", "--config", path.join(dir, "missing.yaml"));
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("config file not found");
   });
 });
 

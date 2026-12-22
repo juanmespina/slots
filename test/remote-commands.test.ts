@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadConfig, type Config } from "../src/config.ts";
+import { ConfigError, loadConfig, type Config } from "../src/config.ts";
 import { processStartTime } from "../src/lock.ts";
 import {
   ensureTunnel,
@@ -327,14 +327,24 @@ describe("tryRemoteRoute", () => {
   it("routes to the remote when there is no slots.yaml at all", async () => {
     // a remote-only caller in a folder without a config: resolveTarget fails on
     // the missing file, so the remote tunnels still get their say
+    const empty = path.join(dir, "empty");
+    mkdirSync(empty);
     seedTunnel("box", 2, "remote-task");
     const { deps } = fakeDeps({ listTunnels });
     const found = await tryRemoteRoute(
-      { ...env(), configFile: path.join(dir, "missing.yaml") },
+      { ...env(), cwd: empty, configFile: undefined },
       "remote-task",
       deps,
     );
     expect(found?.name).toBe("box");
+  });
+
+  it("throws ConfigError when an explicit --config file is missing", async () => {
+    seedTunnel("box", 2, "remote-task");
+    const { deps } = fakeDeps({ listTunnels });
+    await expect(
+      tryRemoteRoute({ ...env(), configFile: path.join(dir, "missing.yaml") }, "remote-task", deps),
+    ).rejects.toThrow(ConfigError);
   });
 
   it("still reports a broken slots.yaml instead of routing", async () => {

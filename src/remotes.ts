@@ -143,8 +143,8 @@ export const sshCapture: SshRunner = async (remote, command, options = {}) => {
     return await capture("ssh", [...SSH_OPTIONS, "--", remote.host, command], options);
   } catch (error) {
     // a remote `slots --json` answer travels on stdout even when it exits non-zero
-    // ({ok:false,code,...} keeps its code remotely) — only empty stdout is an ssh failure
-    if (error instanceof ProcessError && error.stdout.trim() !== "") {
+    // ({ok:false,code,...} keeps its code remotely) — only empty stdout or a timeout is an ssh failure
+    if (error instanceof ProcessError && !error.timedOut && error.stdout.trim() !== "") {
       return error.stdout;
     }
     throw sshFailure(remote.host, error);
@@ -399,6 +399,12 @@ export async function remoteAdd(
       `'${name}' is not a valid remote name (use letters, digits, '.', '_' or '-')`,
       "usage",
     );
+  }
+  const parsedSpec = remoteSpecSchema.safeParse(spec);
+  if (!parsedSpec.success) {
+    const issue = parsedSpec.error.issues[0];
+    const field = issue?.path.map(String).join(".") || "remote";
+    throw new SlotsError(`invalid ${field}: ${issue?.message ?? "invalid remote spec"}`, "usage");
   }
   const home = options.home ?? homedir();
   const ssh = options.ssh ?? sshCapture;

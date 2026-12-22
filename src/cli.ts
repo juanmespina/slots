@@ -450,7 +450,7 @@ async function main(): Promise<void> {
     if (slotArg !== undefined) {
       const remote = await tryRemoteRoute(routeEnv, slotArg);
       if (remote !== null) {
-        return remoteDispatch("logs", remote, await configFor(process.cwd(), values.config), {
+        return remoteDispatch("logs", remote, await configForRemote(process.cwd(), values.config), {
           slotArg,
           extra,
           services,
@@ -488,7 +488,7 @@ async function main(): Promise<void> {
     if (slotOrService !== undefined) {
       const remote = await tryRemoteRoute(routeEnv, slotOrService);
       if (remote !== null) {
-        return remoteDispatch("exec", remote, await configFor(process.cwd(), values.config), {
+        return remoteDispatch("exec", remote, await configForRemote(process.cwd(), values.config), {
           slotArg: slotOrService,
           extra,
           services,
@@ -521,7 +521,7 @@ async function main(): Promise<void> {
     if (slotArg !== undefined) {
       throw new SlotsError("'focus' takes a slot or --off, not both", "usage");
     }
-    return focusOff({ config: await configFor(process.cwd(), values.config) });
+    return focusOff({ config: await configForRemote(process.cwd(), values.config) });
   }
 
   // A slot/alias argument that resolves to a remote tunnel routes the command there.
@@ -530,14 +530,19 @@ async function main(): Promise<void> {
     remoteTarget = await tryRemoteRoute(routeEnv, slotArg);
   }
   if (remoteTarget !== null) {
-    return remoteDispatch(command, remoteTarget, await configFor(process.cwd(), values.config), {
-      slotArg,
-      extra,
-      services,
-      values,
-      execTail,
-      json: jsonRequested,
-    });
+    return remoteDispatch(
+      command,
+      remoteTarget,
+      await configForRemote(process.cwd(), values.config),
+      {
+        slotArg,
+        extra,
+        services,
+        values,
+        execTail,
+        json: jsonRequested,
+      },
+    );
   }
 
   const target = await targetOf(slotArg);
@@ -607,13 +612,17 @@ async function configFor(cwd: string, configFile: string | undefined) {
 }
 
 // A --remote call may run from a folder with no slots.yaml at all: "not found"
-// falls back to the shared remote namespace, while a present-but-broken file
-// still reports its own error.
+// falls back to the shared remote namespace when no --config was passed, while an
+// explicit missing --config or a present-but-broken file still reports its own error.
 async function configForRemote(cwd: string, configFile: string | undefined): Promise<Config> {
   try {
     return await configFor(cwd, configFile);
   } catch (error) {
-    if (error instanceof ConfigError && error.message.startsWith("config file not found")) {
+    if (
+      configFile === undefined &&
+      error instanceof ConfigError &&
+      error.message.startsWith("config file not found")
+    ) {
       return remoteFallbackConfig();
     }
     throw error;

@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.ts";
 import { SlotsError } from "../src/errors.ts";
 import { capture, ProcessError } from "../src/process.ts";
@@ -18,10 +18,16 @@ import {
   remotePayload,
   remoteRemove,
   resolveRemote,
+  sshCapture,
   verifyRemote,
   type Remote,
   type SshRunner,
 } from "../src/remotes.ts";
+
+vi.mock("../src/process.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/process.ts")>();
+  return { ...actual, capture: vi.fn(actual.capture) };
+});
 
 // Every test injects its own SshRunner: no real ssh, no network. The runner records the
 // command strings it gets so the tests can check what would have run on the remote.
@@ -196,6 +202,19 @@ describe("remoteAdd / remoteRemove", () => {
     ).rejects.toThrow(/not a valid remote name/);
   });
 
+  it("rejects a host starting with '-' as a usage error before calling ssh", async () => {
+    const { ssh, commands } = fakeSsh();
+    try {
+      await remoteAdd("bad", { host: "-oProxyCommand=evil", path: "/p" }, { home, ssh });
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(SlotsError);
+      expect((error as SlotsError).code).toBe("usage");
+      expect((error as Error).message).toContain("must not start with '-'");
+    }
+    expect(commands).toEqual([]);
+  });
+
   it("verifies, resolves the binary and saves the entry", async () => {
     const { ssh, commands } = fakeSsh({
       "command -v slots": "/home/u/.local/bin/slots\n",
@@ -332,6 +351,15 @@ describe("probing and invoking", () => {
         code: "safety",
       });
     }
+  });
+
+  it("sshCapture throws a timeout error even when ssh wrote partial stdout before timing out", async () => {
+    vi.mocked(capture).mockRejectedValueOnce(
+      new ProcessError("ssh box.lan true", null, "", true, '{"ok":true,"partial":'),
+    );
+    await expect(sshCapture(remote({ host: "box.lan" }), "true", { timeout: 100 })).rejects.toThrow(
+      "ssh to box.lan timed out",
+    );
   });
 
   it("remotePorts keeps only the published TCP ports of running services", async () => {
