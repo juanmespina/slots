@@ -135,6 +135,24 @@ describe("other arguments", () => {
   });
 });
 
+describe("push", () => {
+  it("exits non-zero listing the skipped repos when one cannot be pushed", async () => {
+    const slot = path.join(dir, "slots", "cli", "1");
+    mkdirSync(slot, { recursive: true });
+    writeFileSync(
+      path.join(slot, "slot.json"),
+      JSON.stringify({ repos: { api: { worktree: path.join(dir, "gone") } } }),
+    );
+
+    const result = await run("push", "1");
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("does not exist; skipping");
+    expect(result.stderr).toContain("skipped 1 repo");
+    expect(result.stderr).toContain("api");
+  });
+});
+
 describe("init arguments", () => {
   it("rejects options it does not take", async () => {
     const result = await run("init", "--branch", "x");

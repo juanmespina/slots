@@ -5,16 +5,17 @@
 // truth; the registry is rebuilt by `up`, pruned by `down` and self-heals entries whose
 // folder vanished.
 //
-// Writes go through a mkdir lock (`registry.lock/`) like the ssh config edit did, and the
-// file is replaced atomically with tmp+rename so a crash never leaves a torn file.
+// Writes go through a pid lock (`registry.lock`) — the same writeFile+link pattern the
+// slot locks use — and the file is replaced atomically with tmp+rename so a crash never
+// leaves a torn file.
 
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
+import { readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { SlotsError } from "./errors.ts";
-import { isProcessAlive } from "./lock.ts";
+import { withPidLockFile } from "./lock.ts";
 
 const entrySchema = z.strictObject({
   configFile: z.string().min(1),
@@ -34,8 +35,7 @@ const sameSlot = (a: RegistryEntry, b: { project: string; slot: number }): boole
 
 export const registryFile = (home: string = homedir()): string =>
   path.join(home, ".slots", "registry.json");
-const lockDir = (home: string) => path.join(home, ".slots", "registry.lock");
-const LOCK_ATTEMPTS = 200;
+const lockFile = (home: string) => path.join(home, ".slots", "registry.lock");
 
 /** A path key that survives links and Windows short names, like isInside does. */
 const canonical = (dir: string): string =>
@@ -47,41 +47,15 @@ export function containsPath(parent: string, child: string): boolean {
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-function lockOwner(home: string): number | null {
-  try {
-    const pid = Number(readFileSync(path.join(lockDir(home), "pid"), "utf8").trim());
-    return Number.isInteger(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
-}
-
 async function withRegistryLock<T>(home: string, command: () => Promise<T>): Promise<T> {
-  const dir = lockDir(home);
-  await mkdir(path.dirname(dir), { recursive: true });
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await mkdir(dir);
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const owner = lockOwner(home);
-      if (owner !== null && isProcessAlive(owner)) {
-        throw new SlotsError(
-          `the slots registry is busy: another slots command (pid ${owner}) is updating it`,
-          "busy",
-        );
-      }
-      await rm(dir, { recursive: true, force: true });
-      if (attempt >= LOCK_ATTEMPTS) throw new SlotsError("the slots registry stayed locked");
-    }
-  }
-  try {
-    writeFileSync(path.join(dir, "pid"), String(process.pid));
-    return await command();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+  // a directory at the lock path can only come from a pre-release build whose mkdir lock
+  // never shipped; it holds no pid the file lock can honor, so the helper retires it as
+  // a stale ownerless lock inside the atomic retry loop
+  return withPidLockFile(
+    lockFile(home),
+    command,
+    (owner) => `the slots registry is busy: another slots command (pid ${owner}) is updating it`,
+  );
 }
 
 // A corrupt registry loses folder detection, nothing else: treat it as empty and let the

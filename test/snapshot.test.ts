@@ -452,4 +452,57 @@ describe("configuration and storage", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("skipping volume"));
     expect(readFileSync(path.join(snap, "1.tar"), "utf8")).toBe("archive");
   });
+  it("records restored Postgres services as seeded in slot.json", async () => {
+    const { config, snap, root } = stored();
+    writeFileSync(path.join(snap, "0.dump"), "dump");
+    const stateFile = path.join(root, "1", "slot.json");
+    writeFileSync(
+      stateFile,
+      JSON.stringify({ repos: { api: { branch: "b" } }, seededServices: ["old"] }),
+    );
+    vi.mocked(serviceStates).mockResolvedValue(new Map([["db", "running"]]));
+    vi.mocked(spawn).mockImplementation(() => {
+      const child = new EventEmitter() as unknown as ReturnType<typeof spawn>;
+      Object.assign(child, { stderr: new EventEmitter() });
+      process.nextTick(() => (child as unknown as EventEmitter).emit("close", 0));
+      return child;
+    });
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await expect(reset({ config }, 1, { services: ["db"] })).resolves.toMatchObject({
+      restored: ["db"],
+    });
+
+    const state = JSON.parse(readFileSync(stateFile, "utf8")) as {
+      seededServices?: string[];
+      repos: Record<string, unknown>;
+    };
+    expect(state.seededServices).toEqual(["old", "db"]);
+    expect(state.repos).toEqual({ api: { branch: "b" } });
+  });
+  it("writes a minimal seed record when slot.json is missing", async () => {
+    // without it the next up would treat the restored service as unseeded and drop
+    // and recreate a database that already holds post-restore work
+    const { config, snap, root } = stored();
+    writeFileSync(path.join(snap, "0.dump"), "dump");
+    vi.mocked(serviceStates).mockResolvedValue(new Map([["db", "running"]]));
+    vi.mocked(spawn).mockImplementation(() => {
+      const child = new EventEmitter() as unknown as ReturnType<typeof spawn>;
+      Object.assign(child, { stderr: new EventEmitter() });
+      process.nextTick(() => (child as unknown as EventEmitter).emit("close", 0));
+      return child;
+    });
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await expect(reset({ config }, 1, { services: ["db"] })).resolves.toMatchObject({
+      restored: ["db"],
+    });
+
+    const state = JSON.parse(readFileSync(path.join(root, "1", "slot.json"), "utf8")) as {
+      repos: Record<string, unknown>;
+      seededServices?: string[];
+    };
+    expect(state.repos).toEqual({});
+    expect(state.seededServices).toEqual(["db"]);
+  });
 });

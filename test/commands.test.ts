@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createSocket } from "node:dgram";
 import {
   existsSync,
@@ -1050,6 +1051,106 @@ describe.skipIf(!dockerAvailable)("after an up that failed midway", () => {
   });
 });
 
+describe.skipIf(!dockerAvailable)("snapshots.seedOnUp", () => {
+  const snapDir = () => path.join(dir, "slots", "unit", "snapshots", "default");
+  const stateFile = () => path.join(slotFolder(), "slot.json");
+
+  function writeSnapshot(dump: Buffer): void {
+    mkdirSync(snapDir(), { recursive: true });
+    writeFileSync(path.join(snapDir(), "0.dump"), dump);
+    writeFileSync(
+      path.join(snapDir(), "snapshot.json"),
+      JSON.stringify({
+        version: 1,
+        timestamp: new Date().toISOString(),
+        project: "unit",
+        entries: [
+          {
+            service: "db",
+            engine: "postgres",
+            image: "postgres:17-alpine",
+            format: "custom",
+            file: "0.dump",
+            sha256: createHash("sha256").update(dump).digest("hex"),
+          },
+        ],
+      }),
+    );
+  }
+
+  // A seed that fails after `compose up` created the container used to be invisible to
+  // the next `up` (which only seeded fresh containers), leaving the slot "up" with an
+  // empty database. The seed must be retried until slot.json records it.
+  it(
+    "retries a failed seed on the next up, then leaves the seeded database alone",
+    { timeout: 300_000 },
+    async () => {
+      writeFileSync(
+        path.join(dir, "docker-compose.yml"),
+        "services:\n  db:\n    image: postgres:17-alpine\n    environment:\n      POSTGRES_HOST_AUTH_METHOD: trust\n",
+      );
+      const api = makeCheckout("wta");
+      const web = makeCheckout("wtw");
+      const ctx = context("snapshots:\n  seedOnUp: true\n");
+      const worktrees = [`api=${api}`, `web=${web}`];
+      const logs: string[] = [];
+      vi.spyOn(console, "log").mockImplementation((line: string) => void logs.push(line));
+
+      try {
+        // a dump pg_restore cannot read: the seed fails after the container exists
+        writeSnapshot(Buffer.from("not a real dump"));
+        await expect(up(ctx, 1, { worktrees })).rejects.toThrow(/exit 1/);
+
+        const [dbContainer] = execFileSync(
+          "docker",
+          [
+            "ps",
+            "-aq",
+            "--filter",
+            "label=com.docker.compose.project=unit-slot1",
+            "--filter",
+            "label=com.docker.compose.service=db",
+          ],
+          { encoding: "utf8" },
+        )
+          .split("\n")
+          .filter(Boolean);
+        expect(dbContainer).toBeTruthy();
+
+        // a dump the restore accepts, captured from the slot's own database
+        writeSnapshot(
+          execFileSync("docker", [
+            "exec",
+            dbContainer as string,
+            "pg_dump",
+            "-Fc",
+            "-U",
+            "postgres",
+            "postgres",
+          ]),
+        );
+
+        logs.length = 0;
+        await up(ctx, 1, { worktrees });
+        expect(logs).toContain("Reset 'db' from snapshot 'default'");
+        let state = JSON.parse(readFileSync(stateFile(), "utf8")) as {
+          seededServices?: string[];
+        };
+        expect(state.seededServices).toEqual(["db"]);
+
+        // once slot.json records the seed, a re-up does not touch the database
+        logs.length = 0;
+        await up(ctx, 1, { worktrees });
+        expect(logs).not.toContain("Reset 'db' from snapshot 'default'");
+        state = JSON.parse(readFileSync(stateFile(), "utf8"));
+        expect(state.seededServices).toEqual(["db"]);
+      } finally {
+        await down(ctx, 1, true).catch(() => {});
+      }
+    },
+  );
+});
+
 describe("push", () => {
   const remote = () => {
     const bare = path.join(dir, "remote.git");
@@ -1083,7 +1184,7 @@ describe("push", () => {
     expect(refs.trim().split("\n").sort()).toEqual(["api-work", "web-work"]);
   });
 
-  it("skips a repo on a detached HEAD with a warning", async () => {
+  it("pushes the valid repos, then rejects naming the repo on a detached HEAD", async () => {
     const bare = remote();
     const api = pushable("wta", "api-work", bare);
     const web = makeCheckout("wtw");
@@ -1091,7 +1192,9 @@ describe("push", () => {
     writeState({ api: { worktree: api }, web: { worktree: web } });
     const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      await push(context(), 1);
+      const check = push(context(), 1);
+      await expect(check).rejects.toThrow(SlotsError);
+      await expect(check).rejects.toThrow(/skipped 1 repo.*web.*detached HEAD/s);
       expect(warnings.mock.calls.flat().join(" ")).toContain("detached HEAD");
     } finally {
       warnings.mockRestore();
@@ -1101,7 +1204,54 @@ describe("push", () => {
       ["--git-dir", bare, "for-each-ref", "--format=%(refname:short)", "refs/heads"],
       { encoding: "utf8" },
     );
+    // the valid repo was still pushed before the command failed
     expect(refs.trim()).toBe("api-work");
+  });
+
+  it("rejects when a repo folder is missing, and still pushes the rest", async () => {
+    const bare = remote();
+    const api = pushable("wta", "api-work", bare);
+    const gone = path.join(dir, "gone");
+    writeState({ api: { worktree: api }, web: { worktree: gone } });
+
+    const check = push(context(), 1);
+    await expect(check).rejects.toThrow(/skipped 1 repo.*web.*does not exist/s);
+    await expect(check).rejects.toThrow(gone);
+
+    const refs = execFileSync(
+      "git",
+      ["--git-dir", bare, "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+      { encoding: "utf8" },
+    );
+    expect(refs.trim()).toBe("api-work");
+  });
+
+  it("reports a folder that is not a git clone as its own reason", async () => {
+    // a folder that exists but has no .git is neither missing nor detached: the
+    // error must name the real reason so whoever reads it fixes the right thing
+    const bare = remote();
+    const web = pushable("wtw", "web-work", bare);
+    const plain = path.join(dir, "plain");
+    mkdirSync(plain, { recursive: true });
+    writeState({ api: { worktree: plain }, web: { worktree: web } });
+
+    const check = push(context(), 1);
+    await expect(check).rejects.toThrow(/skipped 1 repo/);
+    await expect(check).rejects.toThrow(/api: .*is not a git clone/);
+  });
+
+  it("lists every skipped repo in the error", async () => {
+    const web = makeCheckout("wtw");
+    execFileSync("git", ["checkout", "--detach", "HEAD"], { cwd: web });
+    writeState({
+      api: { worktree: path.join(dir, "gone") },
+      web: { worktree: web },
+    });
+
+    const check = push(context(), 1);
+    await expect(check).rejects.toThrow(/skipped 2 repo/);
+    await expect(check).rejects.toThrow(/api: .*does not exist/);
+    await expect(check).rejects.toThrow(/web: .*detached HEAD/);
   });
 });
 

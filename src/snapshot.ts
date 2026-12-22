@@ -13,7 +13,14 @@ import { SlotsError } from "./errors.ts";
 import { locked, withLockFile } from "./lock.ts";
 import { capture, ProcessError, shell, shellQuote } from "./process.ts";
 import { assertNoSymlinks } from "./safefs.ts";
-import { assertSlot, paths, readState, templateContext, type CommandContext } from "./state.ts";
+import {
+  assertSlot,
+  paths,
+  readState,
+  templateContext,
+  writePrivateFile,
+  type CommandContext,
+} from "./state.ts";
 
 export function validateSnapshotName(name: string): string {
   if (
@@ -429,46 +436,71 @@ async function resetUnlocked(
   if (!model) throw new SlotsError(`slot ${slot} has not been brought up`);
   const restored: string[] = [];
   const skipped: string[] = [];
-  await withLockFile(config, "snapshots", async () => {
-    const metadata = await readSnapshot(config, name);
-    const entries = buildResetPlan(metadata, model, options.services);
-    const states = await serviceStates(slotPaths.project);
-    for (const entry of entries) {
-      const file = path.join(snapshotDir(config, name), entry.file);
-      assertNoSymlinks(snapshotRoot(config), file);
-      if (!existsSync(file)) throw new SlotsError(`snapshot data missing: ${entry.file}`, "safety");
-      if (entry.engine === "postgres" && states.get(entry.service) !== "running")
-        throw new SlotsError(`slot Postgres service '${entry.service}' must be running`);
-      if ((await checksum(file)) !== entry.sha256)
-        throw new SlotsError(
-          `snapshot data checksum mismatch: ${entry.file}; slot was not changed`,
-          "safety",
-        );
-    }
-    for (const entry of entries) {
-      if (entry.engine !== "postgres") {
-        skipped.push(String(entry.volume));
-        console.warn(
-          `warning: skipping volume '${entry.volume}': tar restore is not supported; mounted live volumes are never overwritten`,
-        );
-        continue;
+  try {
+    await withLockFile(config, "snapshots", async () => {
+      const metadata = await readSnapshot(config, name);
+      const entries = buildResetPlan(metadata, model, options.services);
+      const states = await serviceStates(slotPaths.project);
+      for (const entry of entries) {
+        const file = path.join(snapshotDir(config, name), entry.file);
+        assertNoSymlinks(snapshotRoot(config), file);
+        if (!existsSync(file))
+          throw new SlotsError(`snapshot data missing: ${entry.file}`, "safety");
+        if (entry.engine === "postgres" && states.get(entry.service) !== "running")
+          throw new SlotsError(`slot Postgres service '${entry.service}' must be running`);
+        if ((await checksum(file)) !== entry.sha256)
+          throw new SlotsError(
+            `snapshot data checksum mismatch: ${entry.file}; slot was not changed`,
+            "safety",
+          );
       }
-      const [, args] = compose(
-        slotPaths.project,
-        [slotPaths.composeFile],
-        ["exec", "-T", entry.service, "sh", "-ec", restoreScript],
-        config,
+      for (const entry of entries) {
+        if (entry.engine !== "postgres") {
+          skipped.push(String(entry.volume));
+          console.warn(
+            `warning: skipping volume '${entry.volume}': tar restore is not supported; mounted live volumes are never overwritten`,
+          );
+          continue;
+        }
+        const [, args] = compose(
+          slotPaths.project,
+          [slotPaths.composeFile],
+          ["exec", "-T", entry.service, "sh", "-ec", restoreScript],
+          config,
+        );
+        await dockerFile(
+          args,
+          path.join(snapshotDir(config, name), entry.file),
+          "read",
+          slotPaths.root,
+        );
+        restored.push(entry.service);
+        console.log(`Reset '${entry.service}' from snapshot '${name}'`);
+      }
+    });
+  } finally {
+    // a service reset to the snapshot counts as seeded for seedOnUp, so a later `up`
+    // leaves it alone instead of undoing the restore; in a finally so a restore that
+    // fails on a later service still records the ones that completed — reseeding them
+    // would drop what was written between the failed up and the retry. Written before
+    // --hooks so a failing hook cannot unmark a restore that already happened, and a
+    // missing slot.json gets a minimal record for the same reason.
+    const state = readState(slotPaths.root, slot);
+    if (restored.length > 0) {
+      await writePrivateFile(
+        slotPaths.stateFile,
+        JSON.stringify(
+          {
+            repos: state?.repos ?? {},
+            ...state,
+            seededServices: [...new Set([...(state?.seededServices ?? []), ...restored])],
+          },
+          null,
+          2,
+        ) + "\n",
       );
-      await dockerFile(
-        args,
-        path.join(snapshotDir(config, name), entry.file),
-        "read",
-        slotPaths.root,
-      );
-      restored.push(entry.service);
-      console.log(`Reset '${entry.service}' from snapshot '${name}'`);
     }
-  });
+  }
   if (options.hooks) {
     for (const hook of config.hooks.onUp)
       await shell(
