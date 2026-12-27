@@ -300,6 +300,21 @@ hooks: { onUp: ["echo {slot}"] }
     }
   });
 
+  it("parses defaultRemote without requiring a matching remotes entry", () => {
+    const config = loadConfig(writeConfig(minimal + "defaultRemote: box\n"), home);
+    expect(config.defaultRemote).toBe("box");
+    // it may name a remote that only lives in ~/.slots/remotes.json
+    expect(config.remotes).toEqual({});
+    // absent when not set, so `!== undefined` is a clean check
+    expect("defaultRemote" in loadConfig(writeConfig(minimal), home)).toBe(false);
+  });
+
+  it.each(["../escape", "has space", "42"])("rejects defaultRemote '%s'", (value) => {
+    expect(() => loadConfig(writeConfig(minimal + `defaultRemote: "${value}"\n`), home)).toThrow(
+      /defaultRemote/,
+    );
+  });
+
   it("rejects the removed workspace section as an unknown key", () => {
     const file = writeConfig(minimal + "workspace: { sshPort: 2200 }\n");
     expect(() => loadConfig(file, home)).toThrow(ConfigError);

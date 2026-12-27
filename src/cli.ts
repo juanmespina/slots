@@ -38,6 +38,7 @@ import {
 import {
   namedRemotes,
   remoteAdd,
+  remoteBootstrap,
   remoteRemove,
   resolveRemote,
   verifyRemote,
@@ -49,7 +50,7 @@ import { listSnapshots, removeSnapshot, reset, snapshot } from "./snapshot.ts";
 // which options each command understands; anything else is rejected instead of ignored
 const COMMAND_OPTIONS: Record<string, string[]> = {
   init: ["compose", "config", "force", "help"],
-  up: ["config", "branch", "worktree", "force", "remote", "json", "help"],
+  up: ["config", "branch", "worktree", "force", "remote", "local", "json", "help"],
   down: ["config", "force", "remote", "json", "help"],
   stop: ["config", "remote", "help"],
   start: ["config", "remote", "help"],
@@ -63,7 +64,7 @@ const COMMAND_OPTIONS: Record<string, string[]> = {
   snapshot: ["config", "json", "help"],
   reset: ["config", "snapshot", "hooks", "remote", "json", "help"],
   doctor: ["config", "remote", "json", "help"],
-  remote: ["config", "bin", "json", "help"],
+  remote: ["config", "bin", "tarball", "init", "json", "help"],
   reconnect: ["config", "remote", "json", "help"],
 };
 
@@ -73,7 +74,7 @@ Commands:
   init [--compose <file>] [--config <file>] [--force]
                               inspect the compose file in this folder and write a
                               starting slots.yaml
-  up <slot|task> [--branch <name>] [--worktree <repo>=<path>]... [service...]
+  up <slot|task> [--branch <name>] [--worktree <repo>=<path>]... [--local] [service...]
                               create or update a slot; a task name picks the lowest
                               free slot and records it as the slot's alias, so later
                               commands take it instead of a number; inside a slot
@@ -109,6 +110,10 @@ Commands:
                               logins work; 'focus --off' releases them
   remote add <name> <ssh-host> <remote-path> [--bin <path>]
                               verify and save a remote machine that runs slots
+  remote bootstrap <name> <ssh-host> <remote-path> [--tarball <file>] [--init]
+                              install slots on a remote machine over ssh (no
+                              sudo), optionally run 'slots init' there, verify
+                              it with 'slots doctor' and save it
   remote ls [--json]          list configured remotes
   remote rm <name>            drop a remote saved in ~/.slots/remotes.json
   remote check <name>         re-verify ssh and the remote slots install
@@ -129,10 +134,16 @@ Options:
                         use an existing worktree for <repo> (up, repeatable)
   --remote <name>       run the command on the named remote (up, ls, down, stop,
                         start, context, logs, exec, reset, focus, reconnect,
-                        doctor); slot/alias commands without --remote also find
-                        remote slots whose tunnel is recorded
+                        doctor); 'up' without --remote or --local uses the
+                        config's defaultRemote, and slot/alias commands without
+                        --remote also find remote slots whose tunnel is recorded
+  --local               run 'up' locally even when slots.yaml sets defaultRemote
   --bin <path>          slots binary on the remote (remote add; default: probe
                         the remote PATH and the usual install folders)
+  --tarball <file>      install this local .tgz on the remote instead of the
+                        npm package (remote bootstrap)
+  --init                run 'slots init' on the remote when the project folder
+                        has no slots.yaml (remote bootstrap)
   --tail <n>            lines per service (logs; default 100)
   --follow              keep printing new lines (logs; default is one shot)
   --snapshot <name>     snapshot to restore (reset; default 'default')
@@ -176,6 +187,7 @@ const VALUE_OPTIONS = new Set([
   "--snapshot",
   "--remote",
   "--bin",
+  "--tarball",
 ]);
 
 // slot/alias commands that may route to a remote slot when nothing local matches
@@ -242,7 +254,10 @@ async function main(): Promise<void> {
       force: { type: "boolean", default: false },
       off: { type: "boolean", default: false },
       remote: { type: "string" },
+      local: { type: "boolean", default: false },
       bin: { type: "string" },
+      tarball: { type: "string" },
+      init: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
   });
@@ -300,15 +315,27 @@ async function main(): Promise<void> {
     "snapshot",
     "hooks",
     "remote",
+    "local",
     "bin",
+    "tarball",
+    "init",
   ] as const) {
     const used =
-      key === "force" || key === "off" || key === "json" || key === "follow" || key === "hooks"
+      key === "force" ||
+      key === "off" ||
+      key === "json" ||
+      key === "follow" ||
+      key === "hooks" ||
+      key === "local" ||
+      key === "init"
         ? values[key]
         : values[key] !== undefined;
     if (used && !(COMMAND_OPTIONS[command] ?? []).includes(key)) {
       throw new SlotsError(`'${command}' does not take --${key}`, "usage");
     }
+  }
+  if (values.local === true && values.remote !== undefined) {
+    throw new SlotsError("'up' takes --local or --remote, not both", "usage");
   }
   if (command === "init") {
     return init({ compose: values.compose, config: values.config, force: values.force });
@@ -349,7 +376,12 @@ async function main(): Promise<void> {
   }
 
   if (command === "remote") {
-    return remoteCommands(slotArg, extra, values.config, values.bin);
+    return remoteCommands(slotArg, extra, {
+      config: values.config,
+      bin: values.bin,
+      tarball: values.tarball,
+      init: values.init,
+    });
   }
 
   if (command === "reconnect") {
@@ -416,6 +448,20 @@ async function main(): Promise<void> {
   };
 
   if (command === "up") {
+    // slots.yaml may name a default remote for `up`; --local opts out and --remote
+    // was already dispatched above
+    const config = await configFor(process.cwd(), values.config);
+    if (values.local !== true && config.defaultRemote !== undefined) {
+      const remote = await resolveRemote(config.defaultRemote, config);
+      return remoteDispatch("up", remote, config, {
+        slotArg,
+        extra,
+        services,
+        values,
+        execTail,
+        json: jsonRequested,
+      });
+    }
     const target = await resolveTarget({
       arg: slotArg,
       configFile: values.config,
@@ -629,13 +675,21 @@ async function configForRemote(cwd: string, configFile: string | undefined): Pro
   }
 }
 
-/** `slots remote <add|ls|rm|check>` — manage the named remotes in ~/.slots/remotes.json. */
+/** `slots remote <add|bootstrap|ls|rm|check>` — manage ~/.slots/remotes.json remotes. */
 async function remoteCommands(
   sub: string | undefined,
   args: string[],
-  configFile: string | undefined,
-  bin: string | undefined,
+  flags: {
+    config: string | undefined;
+    bin: string | undefined;
+    tarball: string | undefined;
+    init: boolean;
+  },
 ): Promise<void> {
+  if (sub !== "bootstrap" && (flags.tarball !== undefined || flags.init === true)) {
+    throw new SlotsError("only 'remote bootstrap' takes --tarball and --init", "usage");
+  }
+  const { config: configFile, bin } = flags;
   switch (sub) {
     case "add": {
       if (configFile !== undefined) {
@@ -711,8 +765,34 @@ async function remoteCommands(
       if (!checked.checks.every((check) => check.ok)) process.exitCode = 1;
       return;
     }
+    case "bootstrap": {
+      if (bin !== undefined) {
+        throw new SlotsError("'remote bootstrap' does not take --bin", "usage");
+      }
+      if (configFile !== undefined) {
+        throw new SlotsError("'remote bootstrap' does not take --config", "usage");
+      }
+      const [name, host, remotePath] = args;
+      if (args.length !== 3) {
+        throw new SlotsError("'remote bootstrap' needs <name> <ssh-host> <remote-path>", "usage");
+      }
+      const added = await remoteBootstrap(
+        name as string,
+        { host: host as string, path: remotePath as string },
+        { tarball: flags.tarball, init: flags.init },
+      );
+      if (jsonRequested) {
+        emit({ ok: true, remote: added });
+      } else {
+        console.log(
+          `remote '${added.name}' saved: ssh ${added.host}, project ${added.path} ` +
+            `(slots ${added.installed ? "installed " : ""}at ${added.bin})`,
+        );
+      }
+      return;
+    }
     default:
-      throw new SlotsError(`'remote' needs a subcommand: add, ls, rm or check`, "usage");
+      throw new SlotsError(`'remote' needs a subcommand: add, bootstrap, ls, rm or check`, "usage");
   }
 }
 

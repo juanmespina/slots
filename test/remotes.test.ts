@@ -11,6 +11,7 @@ import {
   posixQuote,
   probeRemoteBin,
   remoteAdd,
+  remoteBootstrap,
   remoteCommand,
   remotePorts,
   remoteDir,
@@ -21,6 +22,7 @@ import {
   sshCapture,
   verifyRemote,
   type Remote,
+  type ScpRunner,
   type SshRunner,
 } from "../src/remotes.ts";
 
@@ -410,5 +412,193 @@ describe("probing and invoking", () => {
             : "doctor",
     );
     expect(order).toEqual(["connect", "dir", "bin", "doctor"]);
+  });
+});
+
+describe("remoteBootstrap", () => {
+  interface BootstrapFake {
+    ssh: SshRunner;
+    commands: string[];
+    /** Make later `command -v slots` probes answer this path, like an install did. */
+    setBin: (bin: string) => void;
+  }
+
+  // An ssh fake for bootstrap: answers the reachability/dir/node/npm/bin probes and
+  // the marked install/init commands. `slotsBin` presets an installed binary (the
+  // reuse path); without it `command -v slots` misses until an npm install "runs".
+  // Marked commands (sh -c '... && printf __SLOTS_OK__ || printf __SLOTS_FAIL__:$?')
+  // get a reply ending in the marker, mirroring what the remote would print.
+  function bootstrapSsh(
+    replies: Record<string, string | ((fake: BootstrapFake) => string)> = {},
+    slotsBin?: string,
+  ): BootstrapFake {
+    const commands: string[] = [];
+    const state = { bin: slotsBin };
+    const fake: BootstrapFake = {
+      commands,
+      setBin: (bin) => {
+        state.bin = bin;
+      },
+      ssh: async (_remote, command) => {
+        commands.push(command);
+        for (const [needle, reply] of Object.entries(replies)) {
+          if (command.includes(needle)) {
+            return typeof reply === "function" ? reply(fake) : reply;
+          }
+        }
+        if (command === "true") return "";
+        if (command.includes("rm -f")) return "";
+        if (command.includes("-d ")) return "ok\n";
+        if (command.includes("node -v")) return "node:v24.2.0\nnpm:yes\n";
+        if (command.includes("command -v slots")) {
+          return state.bin === undefined ? "\n" : `${state.bin}\n`;
+        }
+        if (command.includes("npm install -g")) {
+          state.bin = "/home/u/.local/bin/slots";
+          return "__SLOTS_OK__\n";
+        }
+        if (command.includes("'init'")) return "__SLOTS_OK__\n";
+        if (command.includes("-f ")) return "yes\n";
+        if (command.includes("doctor")) return JSON.stringify({ ok: true, checks: [] });
+        return "";
+      },
+    };
+    return fake;
+  }
+
+  const spec = { host: "h", path: "/p" };
+
+  it("reuses an existing remote slots without installing", async () => {
+    const { ssh, commands } = bootstrapSsh({}, "/u/bin/slots");
+    const result = await remoteBootstrap("box", spec, { home, ssh });
+
+    expect(result).toMatchObject({ installed: false, bin: "/u/bin/slots" });
+    expect(commands.some((c) => c.includes("npm install"))).toBe(false);
+    // remoteAdd still re-verifies with doctor and saves the resolved bin
+    expect(commands.some((c) => c.includes("doctor"))).toBe(true);
+    const saved = JSON.parse(readFileSync(path.join(home, ".slots", "remotes.json"), "utf8"));
+    expect(saved.box).toEqual({ host: "h", path: "/p", bin: "/u/bin/slots" });
+  });
+
+  it("installs @juanmespina/slots globally when slots is absent", async () => {
+    const { ssh, commands } = bootstrapSsh();
+    const result = await remoteBootstrap("box", spec, { home, ssh });
+
+    expect(result.installed).toBe(true);
+    expect(result.bin).toBe("/home/u/.local/bin/slots");
+    const install = commands.find((c) => c.includes("npm install -g"));
+    expect(install).toContain("@juanmespina/slots");
+    expect(commands.some((c) => c.includes("--prefix"))).toBe(false);
+  });
+
+  it("retries a permission-denied install under ~/.local without sudo", async () => {
+    const { ssh, commands } = bootstrapSsh({
+      // checked before "npm install -g" because the retry command contains both
+      "--prefix": (fake) => {
+        fake.setBin("/home/u/.local/bin/slots");
+        return "__SLOTS_OK__\n";
+      },
+      "npm install -g": "npm error code EACCES\nnpm error permission denied\n__SLOTS_FAIL__:1\n",
+    });
+    const result = await remoteBootstrap("box", spec, { home, ssh });
+
+    expect(result.installed).toBe(true);
+    expect(result.bin).toBe("/home/u/.local/bin/slots");
+    expect(commands.some((c) => c.includes("--prefix") && c.includes("$HOME/.local"))).toBe(true);
+  });
+
+  it("uploads --tarball via scp, installs it and removes the remote temp file", async () => {
+    const tgz = path.join(dir, "slots-0.1.0.tgz");
+    writeFileSync(tgz, "fake tgz");
+    const { ssh, commands } = bootstrapSsh();
+    const scpCalls: { local: string; remote: string }[] = [];
+    const scp: ScpRunner = async (_remote, local, remotePath) => {
+      scpCalls.push({ local, remote: remotePath });
+    };
+    const result = await remoteBootstrap("box", spec, { home, ssh, scp, tarball: tgz });
+
+    expect(result.installed).toBe(true);
+    expect(scpCalls).toHaveLength(1);
+    expect(scpCalls[0]?.local).toBe(tgz);
+    expect(scpCalls[0]?.remote).toMatch(/^\/tmp\/slots-bootstrap-.*\.tgz$/);
+    const remoteTmp = scpCalls[0]!.remote;
+    expect(commands.some((c) => c.includes("npm install -g") && c.includes(remoteTmp))).toBe(true);
+    expect(commands.some((c) => c.startsWith("rm -f") && c.includes(remoteTmp))).toBe(true);
+  });
+
+  it("removes the remote temp file even when the install fails", async () => {
+    const tgz = path.join(dir, "slots-0.1.0.tgz");
+    writeFileSync(tgz, "fake tgz");
+    const { ssh, commands } = bootstrapSsh({
+      "npm install -g": "npm error boom\n__SLOTS_FAIL__:1\n",
+    });
+    const scpCalls: string[] = [];
+    const scp: ScpRunner = async (_remote, _local, remotePath) => {
+      scpCalls.push(remotePath);
+    };
+    await expect(remoteBootstrap("box", spec, { home, ssh, scp, tarball: tgz })).rejects.toThrow(
+      /installing slots failed/,
+    );
+    expect(commands.some((c) => c.startsWith("rm -f") && c.includes(scpCalls[0] as string))).toBe(
+      true,
+    );
+  });
+
+  it("rejects a --tarball that is missing or not a file before any ssh call", async () => {
+    const { ssh, commands } = bootstrapSsh();
+    await expect(
+      remoteBootstrap("box", spec, { home, ssh, tarball: path.join(dir, "gone.tgz") }),
+    ).rejects.toThrow(/--tarball: file not found/);
+    await expect(remoteBootstrap("box", spec, { home, ssh, tarball: dir })).rejects.toThrow(
+      /--tarball/,
+    );
+    try {
+      await remoteBootstrap("box", spec, { home, ssh, tarball: path.join(dir, "gone.tgz") });
+      expect.unreachable();
+    } catch (error) {
+      expect((error as SlotsError).code).toBe("usage");
+    }
+    expect(commands).toEqual([]);
+  });
+
+  it("runs remote slots init with --init only when slots.yaml is missing", async () => {
+    const missing = bootstrapSsh({ "-f ": "no\n" }, "/u/bin/slots");
+    await remoteBootstrap("box", spec, { home, ssh: missing.ssh, init: true });
+    expect(missing.commands.some((c) => c.includes("cd --") && c.includes("'init'"))).toBe(true);
+
+    const present = bootstrapSsh({}, "/u/bin/slots"); // the -f probe answers yes
+    await remoteBootstrap("box", spec, { home, ssh: present.ssh, init: true });
+    expect(present.commands.some((c) => c.includes("'init'"))).toBe(false);
+  });
+
+  it("surfaces a failed remote slots init", async () => {
+    const { ssh } = bootstrapSsh(
+      { "-f ": "no\n", "'init'": "boom\n__SLOTS_FAIL__:3\n" },
+      "/u/bin/slots",
+    );
+    await expect(remoteBootstrap("box", spec, { home, ssh, init: true })).rejects.toThrow(
+      /'slots init' failed \(exit 3\)/,
+    );
+  });
+
+  it("detects an npm install failure that printed output", async () => {
+    // sshCapture returns a failed command's stdout, so the __SLOTS_FAIL__ marker is
+    // the only trustworthy signal — without it this looked like a success
+    const { ssh } = bootstrapSsh({
+      "npm install -g": "added 1 package, and audited 2 packages\n__SLOTS_FAIL__:1\n",
+    });
+    await expect(remoteBootstrap("box", spec, { home, ssh })).rejects.toThrow(
+      /installing slots failed \(exit 1\)[\s\S]*added 1 package/,
+    );
+  });
+
+  it.each([
+    ["node:v20.11.1\nnpm:yes\n", /needs Node 24 or newer/],
+    ["node:\nnpm:yes\n", /node is not on the ssh PATH/],
+    ["node:v24.0.0\nnpm:no\n", /npm is not on the ssh PATH/],
+  ])("fails clearly when the remote tools answer %j", async (probe, message) => {
+    const { ssh, commands } = bootstrapSsh({ "node -v": probe });
+    await expect(remoteBootstrap("box", spec, { home, ssh })).rejects.toThrow(message);
+    expect(commands.some((c) => c.includes("npm install"))).toBe(false);
   });
 });

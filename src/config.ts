@@ -112,6 +112,9 @@ const configSchema = z.strictObject({
     .prefault({}),
   // named SSH remotes that run slots themselves; merged over ~/.slots/remotes.json
   remotes: z.record(remoteNameSchema, remoteSpecSchema).prefault({}),
+  // the remote `up` targets when neither --remote nor --local is passed; it is
+  // resolved at command time, so it may live in ~/.slots/remotes.json only
+  defaultRemote: remoteNameSchema.optional(),
   snapshots: z
     .strictObject({
       source: z.string().min(1).optional(),
@@ -166,6 +169,7 @@ export interface Config {
   snapshots?: { source?: string | undefined; engine?: "postgres" | undefined; seedOnUp: boolean };
   volumes: { copy: string[] | true; from?: string };
   remotes: Record<string, RemoteSpec>;
+  defaultRemote?: string | undefined;
 }
 
 export type RemoteSpec = z.infer<typeof remoteSpecSchema>;
@@ -321,5 +325,6 @@ export function loadConfig(file: string, home: string = homedir()): Config {
       ...(data.volumes.from === undefined ? {} : { from: data.volumes.from }),
     },
     remotes: data.remotes,
+    ...(data.defaultRemote === undefined ? {} : { defaultRemote: data.defaultRemote }),
   };
 }
