@@ -470,35 +470,45 @@ export const scpUpload: ScpRunner = async (remote, localPath, remotePath) => {
   }
 };
 
-// bootstrap needs Node >= 24 and npm on the remote; the script answers on stdout and
-// ends in `|| true` so a missing tool is data, not a non-zero exit
+// bootstrap needs Node >= 24 and npm on the remote; the script answers on stdout with
+// `npm:yes` or `npm:no` so a missing tool is data, not a non-zero exit
 const NODE_PROBE = `sh -c ${posixQuote(
   "v=$(node -v 2>/dev/null || true); printf 'node:%s\\n' \"$v\"; command -v npm >/dev/null 2>&1 && echo npm:yes || echo npm:no",
-)} || true`;
+)}`;
+
+const MARK_OK = "__SLOTS_OK__";
+const MARK_FAIL = "__SLOTS_FAIL__";
+
+const lastLine = (out: string): string => (out.trimEnd().split("\n").at(-1) ?? "").trim();
 
 // sshCapture hands back stdout even when the remote command failed (that is how remote
 // --json error payloads arrive), so an `npm install` that fails after printing would
-// look successful. Commands whose exit status matters append an explicit marker.
+// look successful. Commands whose exit status matters merge stderr into stdout and
+// append an explicit marker line.
 async function markedRun(
   remote: Remote,
   ssh: SshRunner,
   script: string,
 ): Promise<{ ok: boolean; output: string; code?: number | undefined }> {
-  const marked = `${script} && printf '\\n__SLOTS_OK__\\n' || printf '\\n__SLOTS_FAIL__:%s\\n' "$?"`;
+  const marked = `{ ${script}; } 2>&1 && printf '\\n${MARK_OK}\\n' || printf '\\n${MARK_FAIL}:%s\\n' "$?"`;
   const out = await ssh(remote, `sh -c ${posixQuote(marked)}`);
-  const fail = /__SLOTS_FAIL__:(\d+)/.exec(out);
+  const lines = out.trimEnd().split("\n");
+  const last = (lines.at(-1) ?? "").trim();
+  const fail = /^__SLOTS_FAIL__:(\d+)$/.exec(last);
+  const ok = last === MARK_OK;
+  const output = ok || fail !== null ? lines.slice(0, -1).join("\n") : out;
   return {
-    ok: fail === null && out.trimEnd().endsWith("__SLOTS_OK__"),
-    output: out,
+    ok,
+    output,
     ...(fail === null ? {} : { code: Number(fail[1]) }),
   };
 }
 
-// the tail of a failed marked run, without the marker line, for error messages
+// the tail of a failed marked run (marker line already stripped) for error messages
 const markedDetail = (out: string): string =>
   out
     .split("\n")
-    .filter((line) => line.trim() !== "" && !line.includes("__SLOTS_"))
+    .filter((line) => line.trim() !== "")
     .slice(-5)
     .join("\n");
 
@@ -540,7 +550,7 @@ export async function remoteBootstrap(
 
   await ssh(remote, "true", { timeout: 20_000 });
   const dirProbe = await ssh(remote, `[ -d ${remoteDir(spec.path)} ] && echo ok || echo no`);
-  if (!dirProbe.includes("ok")) {
+  if (lastLine(dirProbe) !== "ok") {
     throw new SlotsError(`remote '${name}': ${spec.path} is not a directory on ${spec.host}`);
   }
   const tools = await ssh(remote, NODE_PROBE);
@@ -563,9 +573,11 @@ export async function remoteBootstrap(
 
   // npm install -g as a plain user: a permission failure on the global prefix retries
   // under ~/.local, which the bin probe already searches — no sudo anywhere
-  const install = async (what: string): Promise<void> => {
+  const install = async (what: string): Promise<boolean> => {
     let result = await marked(`npm install -g ${what}`);
-    if (!result.ok && /EACCES|EPERM|permission denied/i.test(result.output)) {
+    let usedLocalPrefix = false;
+    if (!result.ok && /EACCES|EPERM|EROFS|permission denied/i.test(result.output)) {
+      usedLocalPrefix = true;
       result = await marked(`npm install -g --prefix "$HOME/.local" ${what}`);
     }
     if (!result.ok) {
@@ -575,33 +587,47 @@ export async function remoteBootstrap(
           (detail === "" ? "" : `:\n${detail}`),
       );
     }
+    return usedLocalPrefix;
   };
 
   let installed = false;
+  let usedLocalPrefix = false;
   let bin =
     options.tarball === undefined
       ? (remote.bin ?? binFromProbeOutput(await ssh(remote, BIN_PROBE)))
       : undefined;
   if (bin === undefined) {
     if (options.tarball === undefined) {
-      await install("@juanmespina/slots");
+      usedLocalPrefix = await install("@juanmespina/slots");
     } else {
-      // scp takes a literal remote path, so the temp file name is chosen locally
-      const remoteTmp = `/tmp/slots-bootstrap-${process.pid}-${randomBytes(6).toString("hex")}.tgz`;
+      // Home-relative name: matches scp's default directory and $HOME on both POSIX
+      // and Windows Git Bash OpenSSH (where scp writes /tmp to C:\tmp, not Git Bash's /tmp).
+      const remoteTmpName = `slots-bootstrap-${process.pid}-${randomBytes(6).toString("hex")}.tgz`;
+      const remoteTmpShell = remoteDir(`~/${remoteTmpName}`);
       try {
-        await (options.scp ?? scpUpload)(remote, options.tarball, remoteTmp);
-        await install(posixQuote(remoteTmp));
+        await (options.scp ?? scpUpload)(remote, options.tarball, remoteTmpName);
+        usedLocalPrefix = await install(remoteTmpShell);
       } finally {
-        await ssh(remote, `rm -f ${posixQuote(remoteTmp)} || true`).catch((error: unknown) => {
-          console.warn(
-            `remote '${name}': could not remove ${remoteTmp}: ${(error as Error).message}`,
-          );
-        });
+        await ssh(remote, `rm -f ${remoteTmpShell} || true`, { timeout: 20_000 }).catch(
+          (error: unknown) => {
+            console.warn(
+              `remote '${name}': could not remove ${remoteTmpName}: ${(error as Error).message}`,
+            );
+          },
+        );
       }
     }
     installed = true;
     clearRemoteBinCache();
-    bin = await probeRemoteBin({ name, host: spec.host, path: spec.path }, ssh);
+    // prefer the ~/.local copy after a --prefix fallback so a stale /usr/local/bin/slots is not saved
+    if (usedLocalPrefix) {
+      const localProbe = await ssh(
+        remote,
+        `sh -c ${posixQuote('[ -x "$HOME/.local/bin/slots" ] && printf \'%s\\n\' "$HOME/.local/bin/slots" || true')}`,
+      );
+      bin = binFromProbeOutput(localProbe);
+    }
+    bin ??= await probeRemoteBin({ name, host: spec.host, path: spec.path }, ssh);
   }
 
   if (options.init === true) {
@@ -609,7 +635,7 @@ export async function remoteBootstrap(
       remote,
       `[ -f ${remoteDir(`${spec.path}/slots.yaml`)} ] && echo yes || echo no`,
     );
-    if (!yamlProbe.includes("yes")) {
+    if (lastLine(yamlProbe) !== "yes") {
       const result = await marked(remoteCommand({ ...spec, bin }, ["init"]));
       if (!result.ok) {
         const detail = markedDetail(result.output);
