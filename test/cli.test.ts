@@ -368,6 +368,52 @@ describe("defaultRemote", () => {
     expect(result.code).toBe(2);
     expect(result.stderr).toContain("not both");
   });
+
+  it("updates the local slot for plain 'up' inside a local slot folder even with defaultRemote", async () => {
+    setDefaultRemote("ghost");
+    const slot = path.join(dir, "slots", "cli", "1");
+    mkdirSync(slot, { recursive: true });
+    writeFileSync(
+      path.join(slot, "slot.json"),
+      JSON.stringify({
+        config: path.join(dir, "slots.yaml"),
+        repos: { api: { branch: "main" } },
+      }),
+    );
+
+    const result = await runIn(slot, "up");
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("'up' needs --branch");
+    expect(result.stderr).not.toContain("unknown remote");
+  });
+
+  it("'up --remote' overrides defaultRemote", async () => {
+    setDefaultRemote("ghost");
+    const fakeSlotsDir = path.join(dir, "fake-home", ".slots");
+    mkdirSync(fakeSlotsDir, { recursive: true });
+    writeFileSync(
+      path.join(fakeSlotsDir, "remotes.json"),
+      JSON.stringify({ box: { host: "box.lan", path: "/srv/app", bin: "/usr/bin/slots" } }),
+    );
+
+    const result = await runRawWithEnv(
+      dir,
+      { PATH: "", Path: "" },
+      "up",
+      "task",
+      "--remote",
+      "box",
+      "--branch",
+      "feat/x",
+      "--config",
+      path.join(dir, "slots.yaml"),
+    );
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("ssh is not on PATH");
+    expect(result.stderr).not.toContain("unknown remote");
+  });
 });
 
 describe("remote bootstrap arguments", () => {

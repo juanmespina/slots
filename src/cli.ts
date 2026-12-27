@@ -448,28 +448,49 @@ async function main(): Promise<void> {
   };
 
   if (command === "up") {
-    // slots.yaml may name a default remote for `up`; --local opts out and --remote
-    // was already dispatched above
+    // slots.yaml may name a default remote for `up`; --local opts out, --remote was
+    // already dispatched above, and plain `up` inside a local slot updates that slot
     const config = await configFor(process.cwd(), values.config);
+    let localTarget: Awaited<ReturnType<typeof resolveTarget>> | undefined;
     if (values.local !== true && config.defaultRemote !== undefined) {
-      const remote = await resolveRemote(config.defaultRemote, config);
-      return remoteDispatch("up", remote, config, {
-        slotArg,
-        extra,
-        services,
-        values,
-        execTail,
-        json: jsonRequested,
-      });
+      if (slotArg === undefined) {
+        try {
+          localTarget = await resolveTarget({
+            arg: undefined,
+            configFile: values.config,
+            cwd: process.cwd(),
+          });
+        } catch (error) {
+          if (
+            !(error instanceof SlotsError) ||
+            !error.message.startsWith("this folder is not part of a slot")
+          ) {
+            throw error;
+          }
+        }
+      }
+      if (localTarget === undefined) {
+        const remote = await resolveRemote(config.defaultRemote, config);
+        return remoteDispatch("up", remote, config, {
+          slotArg,
+          extra,
+          services,
+          values,
+          execTail,
+          json: jsonRequested,
+        });
+      }
     }
-    const target = await resolveTarget({
-      arg: slotArg,
-      configFile: values.config,
-      cwd: process.cwd(),
-      allowNew: true,
-      branch: values.branch,
-      newAlias: values.branch === undefined ? undefined : aliasForBranch(values.branch),
-    });
+    const target =
+      localTarget ??
+      (await resolveTarget({
+        arg: slotArg,
+        configFile: values.config,
+        cwd: process.cwd(),
+        allowNew: true,
+        branch: values.branch,
+        newAlias: values.branch === undefined ? undefined : aliasForBranch(values.branch),
+      }));
     const result = await up({ config: target.config }, target.slot, {
       branch: values.branch,
       worktrees: values.worktree,
