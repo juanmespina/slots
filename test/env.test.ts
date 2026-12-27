@@ -18,6 +18,7 @@ import {
   EnvError,
   copyEnvFiles,
   findPortReferences,
+  renameWithRetry,
   renderTemplate,
   setEnvValues,
   type TemplateContext,
@@ -422,5 +423,44 @@ describe.skipIf(process.platform === "win32")("cross-group exposure", () => {
     await copyEnvFiles(source, dest, [".env"]);
 
     expect(mode(path.join(dest, ".env"))).toBe(0o640);
+  });
+});
+
+describe("renameWithRetry", () => {
+  const errno = (code: string, message = code) =>
+    Object.assign(new Error(message), { code }) as NodeJS.ErrnoException;
+
+  it("recovers from transient EPERM and EBUSY errors", async () => {
+    const errors = [errno("EPERM"), errno("EBUSY")];
+    const renameFn = vi.fn(async () => {
+      const next = errors.shift();
+      if (next !== undefined) throw next;
+    });
+
+    await renameWithRetry("a.tmp", "a", renameFn);
+
+    expect(renameFn).toHaveBeenCalledTimes(3);
+    expect(renameFn).toHaveBeenCalledWith("a.tmp", "a");
+  });
+
+  it("throws immediately on non-transient errors without retrying", async () => {
+    const err = errno("ENOENT");
+    const renameFn = vi.fn(async () => {
+      throw err;
+    });
+
+    await expect(renameWithRetry("a.tmp", "a", renameFn)).rejects.toBe(err);
+    expect(renameFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("throws the last error after exhausting retries on persistent EPERM", async () => {
+    let count = 0;
+    const renameFn = vi.fn(async () => {
+      count += 1;
+      throw errno("EPERM", `eperm-${count}`);
+    });
+
+    await expect(renameWithRetry("a.tmp", "a", renameFn)).rejects.toThrow("eperm-6");
+    expect(renameFn).toHaveBeenCalledTimes(6);
   });
 });

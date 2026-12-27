@@ -1,7 +1,32 @@
 import { lstatSync, statSync } from "node:fs";
 import { link, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { assertNoSymlinks } from "./safefs.ts";
+
+const RENAME_RETRY_DELAYS = [50, 100, 200, 400, 800];
+
+/**
+ * Renames `from` to `to`, retrying transient Windows `EPERM` / `EBUSY` errors
+ * (e.g. antivirus or NTFS indexing briefly holding a freshly created file).
+ */
+export async function renameWithRetry(
+  from: string,
+  to: string,
+  renameFn: (a: string, b: string) => Promise<void> = rename,
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await renameFn(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const delay = RENAME_RETRY_DELAYS[attempt];
+      if ((code !== "EPERM" && code !== "EBUSY") || delay === undefined) throw error;
+      await sleep(delay);
+    }
+  }
+}
 
 export class EnvError extends Error {
   override name = "EnvError";
@@ -350,7 +375,7 @@ async function setEnvFile(
     } finally {
       await handle.close();
     }
-    await rename(temporary, file);
+    await renameWithRetry(temporary, file);
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => {});
     throw error;
