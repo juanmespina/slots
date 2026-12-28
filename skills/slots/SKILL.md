@@ -70,9 +70,12 @@ also opens the managed `ssh -N -L` tunnel that brings the remote slot's ports to
 `localhost`. Slot commands without `--remote` still find a remote slot through its
 recorded tunnel when no local alias or slot matches, so `slots logs my-task` works
 wherever the slot lives. After a laptop sleep or network drop, run `slots reconnect`
-to reopen dead tunnels. To set a remote up, `slots remote add <name> <ssh-host>
-<remote-path>` verifies ssh and the remote `slots` install and saves it in
-`~/.slots/remotes.json` — a `remotes:` map in `slots.yaml` declares project remotes.
+to reopen dead tunnels. To set a remote up, `slots remote bootstrap <name> <ssh-host>
+<remote-path> [--tarball <file>] [--init]` installs slots on it over ssh (no sudo) and
+saves it in `~/.slots/remotes.json`; `slots remote add` does the same when slots is
+already installed there. A `remotes:` map in `slots.yaml` declares project remotes,
+and `defaultRemote: <name>` makes `slots up` use that remote without `--remote`
+(`--local` overrides it).
 
 ## Machine contract
 

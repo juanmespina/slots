@@ -4,6 +4,8 @@
 // and speaks the `slots ... --json` contract, so clones, paths and locks stay native
 // to the remote OS.
 
+import { randomBytes } from "node:crypto";
+import { statSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -162,6 +164,13 @@ const BIN_PROBE_SCRIPT = [
 ].join(" || ");
 const BIN_PROBE = `sh -c ${posixQuote(`${BIN_PROBE_SCRIPT} || true`)}`;
 
+const binFromProbeOutput = (out: string): string | undefined =>
+  out
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => /(^|\/)slots$/.test(line))
+    .at(-1);
+
 /** The slots binary on the remote: `bin` when configured, else probed over ssh. */
 export async function probeRemoteBin(
   remote: Remote,
@@ -169,12 +178,7 @@ export async function probeRemoteBin(
   options: { timeout?: number } = {},
 ): Promise<string> {
   if (remote.bin !== undefined) return remote.bin;
-  const out = await ssh(remote, BIN_PROBE, options);
-  const found = out
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => /(^|\/)slots$/.test(line))
-    .at(-1);
+  const found = binFromProbeOutput(await ssh(remote, BIN_PROBE, options));
   if (found === undefined) {
     throw new SlotsError(
       `slots is not installed on '${remote.host}' (or not on its ssh PATH) — install it there or add it with 'slots remote add ${remote.name} ${remote.host} ${remote.path} --bin <path>'`,
@@ -388,12 +392,7 @@ export async function verifyRemote(
   return { bin, checks };
 }
 
-/** `slots remote add <name> <ssh-host> <remote-path>`: verify, then save with the resolved bin. */
-export async function remoteAdd(
-  name: string,
-  spec: RemoteSpec,
-  options: { home?: string; ssh?: SshRunner } = {},
-): Promise<Remote & { bin: string }> {
+function checkRemoteArgs(name: string, spec: RemoteSpec): void {
   if (!remoteNameSchema.safeParse(name).success) {
     throw new SlotsError(
       `'${name}' is not a valid remote name (use letters, digits, '.', '_' or '-')`,
@@ -406,6 +405,15 @@ export async function remoteAdd(
     const field = issue?.path.map(String).join(".") || "remote";
     throw new SlotsError(`invalid ${field}: ${issue?.message ?? "invalid remote spec"}`, "usage");
   }
+}
+
+/** `slots remote add <name> <ssh-host> <remote-path>`: verify, then save with the resolved bin. */
+export async function remoteAdd(
+  name: string,
+  spec: RemoteSpec,
+  options: { home?: string; ssh?: SshRunner } = {},
+): Promise<Remote & { bin: string }> {
+  checkRemoteArgs(name, spec);
   const home = options.home ?? homedir();
   const ssh = options.ssh ?? sshCapture;
   const remote: Remote = { name, ...spec };
@@ -448,4 +456,199 @@ export async function remoteRemove(
     throw new SlotsError(`remote '${name}' is defined in ${config.file}; remove it there`, "usage");
   }
   throw new SlotsError(`unknown remote '${name}'`, "usage");
+}
+
+/** `scp` of one local file to a remote path; injected into bootstrap like `SshRunner`. */
+export type ScpRunner = (remote: Remote, localPath: string, remotePath: string) => Promise<void>;
+
+/** `scp <localPath> <host>:<remotePath>` with the same client options as the ssh calls. */
+export const scpUpload: ScpRunner = async (remote, localPath, remotePath) => {
+  try {
+    await capture("scp", [...SSH_OPTIONS, "--", localPath, `${remote.host}:${remotePath}`]);
+  } catch (error) {
+    throw sshFailure(remote.host, error);
+  }
+};
+
+// bootstrap needs Node >= 24 and npm on the remote; the script answers on stdout with
+// `npm:yes` or `npm:no` so a missing tool is data, not a non-zero exit
+const NODE_PROBE = `sh -c ${posixQuote(
+  "v=$(node -v 2>/dev/null || true); printf 'node:%s\\n' \"$v\"; command -v npm >/dev/null 2>&1 && echo npm:yes || echo npm:no",
+)}`;
+
+const MARK_OK = "__SLOTS_OK__";
+const MARK_FAIL = "__SLOTS_FAIL__";
+
+const lastLine = (out: string): string => (out.trimEnd().split("\n").at(-1) ?? "").trim();
+
+// sshCapture hands back stdout even when the remote command failed (that is how remote
+// --json error payloads arrive), so an `npm install` that fails after printing would
+// look successful. Commands whose exit status matters merge stderr into stdout and
+// append an explicit marker line.
+async function markedRun(
+  remote: Remote,
+  ssh: SshRunner,
+  script: string,
+): Promise<{ ok: boolean; output: string; code?: number | undefined }> {
+  const marked = `{ ${script}; } 2>&1 && printf '\\n${MARK_OK}\\n' || printf '\\n${MARK_FAIL}:%s\\n' "$?"`;
+  const out = await ssh(remote, `sh -c ${posixQuote(marked)}`);
+  const lines = out.trimEnd().split("\n");
+  const last = (lines.at(-1) ?? "").trim();
+  const fail = /^__SLOTS_FAIL__:(\d+)$/.exec(last);
+  const ok = last === MARK_OK;
+  const output = ok || fail !== null ? lines.slice(0, -1).join("\n") : out;
+  return {
+    ok,
+    output,
+    ...(fail === null ? {} : { code: Number(fail[1]) }),
+  };
+}
+
+// the tail of a failed marked run (marker line already stripped) for error messages
+const markedDetail = (out: string): string =>
+  out
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .slice(-5)
+    .join("\n");
+
+/**
+ * `slots remote bootstrap <name> <ssh-host> <remote-path>`: prepare a machine that has
+ * ssh, Node 24+ and npm but maybe no slots — install @juanmespina/slots there (a
+ * --tarball .tgz uploaded with scp, or the npm package; a ~/.local prefix fallback
+ * means no sudo), optionally run `slots init` when the project has no slots.yaml,
+ * then verify with `slots doctor` and save like `remote add`.
+ */
+export async function remoteBootstrap(
+  name: string,
+  spec: RemoteSpec,
+  options: {
+    home?: string | undefined;
+    ssh?: SshRunner | undefined;
+    scp?: ScpRunner | undefined;
+    /** Local .tgz to upload and install instead of the npm registry package. */
+    tarball?: string | undefined;
+    /** Run `slots init` on the remote when the project has no slots.yaml. */
+    init?: boolean | undefined;
+  } = {},
+): Promise<Remote & { bin: string; installed: boolean }> {
+  checkRemoteArgs(name, spec);
+  if (options.tarball !== undefined) {
+    let isFile = false;
+    try {
+      isFile = statSync(options.tarball).isFile();
+    } catch {
+      // reported below as a usage error
+    }
+    if (!isFile) {
+      throw new SlotsError(`--tarball: file not found: ${options.tarball}`, "usage");
+    }
+  }
+  const ssh = options.ssh ?? sshCapture;
+  const remote: Remote = { name, ...spec };
+  const marked = (script: string) => markedRun(remote, ssh, script);
+
+  await ssh(remote, "true", { timeout: 20_000 });
+  const dirProbe = await ssh(remote, `[ -d ${remoteDir(spec.path)} ] && echo ok || echo no`);
+  if (lastLine(dirProbe) !== "ok") {
+    throw new SlotsError(`remote '${name}': ${spec.path} is not a directory on ${spec.host}`);
+  }
+  const tools = await ssh(remote, NODE_PROBE);
+  const lines = tools.split("\n").map((line) => line.trim());
+  const nodeVersion = lines.find((line) => line.startsWith("node:"))?.slice(5) ?? "";
+  if (nodeVersion === "") {
+    throw new SlotsError(
+      `node is not on the ssh PATH of ${spec.host} — bootstrap needs Node 24 or newer there`,
+    );
+  }
+  const nodeMajor = Number(/^v?(\d+)/.exec(nodeVersion)?.[1]);
+  if (!Number.isInteger(nodeMajor) || nodeMajor < 24) {
+    throw new SlotsError(`node on ${spec.host} is ${nodeVersion} — slots needs Node 24 or newer`);
+  }
+  if (!lines.includes("npm:yes")) {
+    throw new SlotsError(
+      `npm is not on the ssh PATH of ${spec.host} — bootstrap installs slots with npm`,
+    );
+  }
+
+  // npm install -g as a plain user: a permission failure on the global prefix retries
+  // under ~/.local, which the bin probe already searches — no sudo anywhere
+  const install = async (what: string): Promise<boolean> => {
+    let result = await marked(`npm install -g ${what}`);
+    let usedLocalPrefix = false;
+    if (!result.ok && /EACCES|EPERM|EROFS|permission denied/i.test(result.output)) {
+      usedLocalPrefix = true;
+      result = await marked(`npm install -g --prefix "$HOME/.local" ${what}`);
+    }
+    if (!result.ok) {
+      const detail = markedDetail(result.output);
+      throw new SlotsError(
+        `remote '${name}': installing slots failed (exit ${result.code ?? "?"})` +
+          (detail === "" ? "" : `:\n${detail}`),
+      );
+    }
+    return usedLocalPrefix;
+  };
+
+  let installed = false;
+  let usedLocalPrefix = false;
+  let bin =
+    options.tarball === undefined
+      ? (remote.bin ?? binFromProbeOutput(await ssh(remote, BIN_PROBE)))
+      : undefined;
+  if (bin === undefined) {
+    if (options.tarball === undefined) {
+      usedLocalPrefix = await install("@juanmespina/slots");
+    } else {
+      // Home-relative name: matches scp's default directory and $HOME on both POSIX
+      // and Windows Git Bash OpenSSH (where scp writes /tmp to C:\tmp, not Git Bash's /tmp).
+      const remoteTmpName = `slots-bootstrap-${process.pid}-${randomBytes(6).toString("hex")}.tgz`;
+      const remoteTmpShell = remoteDir(`~/${remoteTmpName}`);
+      try {
+        await (options.scp ?? scpUpload)(remote, options.tarball, remoteTmpName);
+        usedLocalPrefix = await install(remoteTmpShell);
+      } finally {
+        await ssh(remote, `rm -f ${remoteTmpShell} || true`, { timeout: 20_000 }).catch(
+          (error: unknown) => {
+            console.warn(
+              `remote '${name}': could not remove ${remoteTmpName}: ${(error as Error).message}`,
+            );
+          },
+        );
+      }
+    }
+    installed = true;
+    clearRemoteBinCache();
+    // prefer the ~/.local copy after a --prefix fallback so a stale /usr/local/bin/slots is not saved
+    if (usedLocalPrefix) {
+      const localProbe = await ssh(
+        remote,
+        `sh -c ${posixQuote('[ -x "$HOME/.local/bin/slots" ] && printf \'%s\\n\' "$HOME/.local/bin/slots" || true')}`,
+      );
+      bin = binFromProbeOutput(localProbe);
+    }
+    bin ??= await probeRemoteBin({ name, host: spec.host, path: spec.path }, ssh);
+  }
+
+  if (options.init === true) {
+    const yamlProbe = await ssh(
+      remote,
+      `[ -f ${remoteDir(`${spec.path}/slots.yaml`)} ] && echo yes || echo no`,
+    );
+    if (lastLine(yamlProbe) !== "yes") {
+      const result = await marked(remoteCommand({ ...spec, bin }, ["init"]));
+      if (!result.ok) {
+        const detail = markedDetail(result.output);
+        throw new SlotsError(
+          `remote '${name}': 'slots init' failed (exit ${result.code ?? "?"})` +
+            (detail === "" ? "" : `:\n${detail}`),
+        );
+      }
+    }
+  }
+
+  // remoteAdd re-runs reachability and `slots doctor --json` with the resolved bin,
+  // then saves {host, path, bin} atomically
+  const saved = await remoteAdd(name, { ...spec, bin }, { home: options.home ?? homedir(), ssh });
+  return { ...saved, installed };
 }

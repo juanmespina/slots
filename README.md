@@ -63,25 +63,25 @@ Runnable examples: [`examples/single-repo`](examples/single-repo) (one repo, API
 
 ## Commands
 
-| Command                                                                          | What it does                                                                   |
-| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `slots init [--compose <file>] [--force]`                                        | Inspect the compose setup and write a starting `slots.yaml`                    |
-| `slots up <n \| task> [--branch <b>] [--worktree <repo>=<path>]... [service...]` | Create or update a slot, then start it; a task name picks the lowest free slot |
-| `slots stop <n \| alias>`                                                        | Stop the containers; keep data and clones                                      |
-| `slots start <n \| alias>`                                                       | Start the stopped containers again                                             |
-| `slots down <n \| alias> [--force]`                                              | Remove containers, volumes and clones                                          |
-| `slots ls [--json]`                                                              | List slots with state, branches, folders, ports and live RAM                   |
-| `slots context [n \| alias] [--json]`                                            | Show folders, service addresses, logs command and repo commands for a slot     |
-| `slots logs [n \| alias] [service] [--tail <n>] [--follow]`                      | Print a slot's logs (one shot, `--tail 100` by default)                        |
-| `slots exec [n \| alias] <service> -- <cmd...>`                                  | Run a command inside a service (auto `-T` without a terminal)                  |
-| `slots push <n \| alias>`                                                        | `git push -u origin <branch>` in every repo of the slot                        |
-| `slots watch <n \| alias>`                                                       | Run `docker compose watch` for the slot                                        |
-| `slots snapshot [name]` / `slots snapshot ls` / `slots snapshot rm <name>`       | Capture the main stack's databases and volumes, list and remove snapshots      |
-| `slots reset <n \| alias> [--snapshot <name>] [--hooks] [service...]`            | Restore a slot's databases from a snapshot                                     |
-| `slots focus <n \| alias>`/`slots focus --off`                                   | Bind the slot's original ports on the host (fixed-port logins)                 |
-| `slots remote add/ls/rm/check`                                                   | Manage SSH remotes that run slots themselves (`~/.slots/remotes.json`)         |
-| `slots reconnect [n \| alias] [--remote <name>]`                                 | Reopen dead ssh tunnels to remote slots                                        |
-| `slots doctor [--json]`                                                          | Check the prerequisites and RAM/disk headroom                                  |
+| Command                                                                          | What it does                                                                                                  |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `slots init [--compose <file>] [--force]`                                        | Inspect the compose setup and write a starting `slots.yaml`                                                   |
+| `slots up <n \| task> [--branch <b>] [--worktree <repo>=<path>]... [service...]` | Create or update a slot, then start it; a task name picks the lowest free slot                                |
+| `slots stop <n \| alias>`                                                        | Stop the containers; keep data and clones                                                                     |
+| `slots start <n \| alias>`                                                       | Start the stopped containers again                                                                            |
+| `slots down <n \| alias> [--force]`                                              | Remove containers, volumes and clones                                                                         |
+| `slots ls [--json]`                                                              | List slots with state, branches, folders, ports and live RAM                                                  |
+| `slots context [n \| alias] [--json]`                                            | Show folders, service addresses, logs command and repo commands for a slot                                    |
+| `slots logs [n \| alias] [service] [--tail <n>] [--follow]`                      | Print a slot's logs (one shot, `--tail 100` by default)                                                       |
+| `slots exec [n \| alias] <service> -- <cmd...>`                                  | Run a command inside a service (auto `-T` without a terminal)                                                 |
+| `slots push <n \| alias>`                                                        | `git push -u origin <branch>` in every repo of the slot                                                       |
+| `slots watch <n \| alias>`                                                       | Run `docker compose watch` for the slot                                                                       |
+| `slots snapshot [name]` / `slots snapshot ls` / `slots snapshot rm <name>`       | Capture the main stack's databases and volumes, list and remove snapshots                                     |
+| `slots reset <n \| alias> [--snapshot <name>] [--hooks] [service...]`            | Restore a slot's databases from a snapshot                                                                    |
+| `slots focus <n \| alias>`/`slots focus --off`                                   | Bind the slot's original ports on the host (fixed-port logins)                                                |
+| `slots remote add/bootstrap/ls/rm/check`                                         | Manage SSH remotes that run slots themselves (`~/.slots/remotes.json`); `bootstrap` also installs slots there |
+| `slots reconnect [n \| alias] [--remote <name>]`                                 | Reopen dead ssh tunnels to remote slots                                                                       |
+| `slots doctor [--json]`                                                          | Check the prerequisites and RAM/disk headroom                                                                 |
 
 All commands except `doctor` take `--config <file>` (default `./slots.yaml`; for `init` it is the file to write). Every slot argument also takes the alias `up <task>` recorded, and inside a slot clone or worktree the slot argument can be dropped entirely — the registry (`~/.slots/registry.json`) tells the command which slot the folder belongs to, even with a custom `slotsDir`.
 
@@ -94,13 +94,15 @@ All commands except `doctor` take `--config <file>` (default `./slots.yaml`; for
 A remote is any machine `ssh user@host` reaches — a LAN box, a VM, a Tailscale node — that runs `slots` itself. Local `slots` drives remote `slots ... --json` over ssh and keeps one managed `ssh -N -L` tunnel per remote slot, forwarding its published ports to `localhost` (a busy local port remaps upward, never fails). No file sync, no `DOCKER_HOST=ssh://`: code, clones and volumes live on the remote.
 
 ```sh
-slots remote add dev dev@192.168.1.20 ~/work/shop   # verifies ssh + remote slots, saves it
+slots remote bootstrap dev dev@192.168.1.20 ~/work/shop # installs remote slots, verifies, saves
 slots up fix-login --branch feat/fix --remote dev   # slot runs on dev, ports tunneled to localhost
 slots ls                                          # local and remote slots, tunnel state included
 slots reconnect                                   # reopen dead tunnels after a sleep/drop
 ```
 
-Remotes are stored in `~/.slots/remotes.json`; a `remotes:` map in `slots.yaml` declares project remotes and wins on a name clash. On a LAN or Tailscale this is zero-config: if `ssh user@host` works, `remote add` handles the rest (first-seen host keys are accepted, changed ones refused).
+`remote bootstrap` prepares a machine that has ssh, Node 24+ and npm: it installs `@juanmespina/slots` there (or a `--tarball <file>` you built locally), falling back to a `~/.local` prefix so no sudo is needed, runs remote `slots init` with `--init` when the project has no `slots.yaml` yet, then verifies `slots doctor` and saves the remote. `remote add` does the same verify-and-save for a machine that already has slots installed.
+
+Remotes are stored in `~/.slots/remotes.json`; a `remotes:` map in `slots.yaml` declares project remotes and wins on a name clash. On a LAN or Tailscale this is zero-config: if `ssh user@host` works, `remote bootstrap` or `remote add` handles the rest (first-seen host keys are accepted, changed ones refused). With `defaultRemote: dev` in `slots.yaml`, plain `slots up` targets `dev` without `--remote`, and `--local` opts back out.
 
 ## Configuration
 
@@ -151,6 +153,8 @@ snapshots:
 remotes: # project remotes; shadows ~/.slots/remotes.json on a name clash
   dev: { host: dev@192.168.1.20, path: ~/work/shop } # ssh target + remote project folder
   # bin: /path/to/slots  # only when the remote ssh PATH cannot find `slots`
+defaultRemote: dev # `slots up` targets this remote unless --remote or --local is
+# given; it may name a remote that only exists in ~/.slots/remotes.json
 ```
 
 Templates in `env.set` and hooks:

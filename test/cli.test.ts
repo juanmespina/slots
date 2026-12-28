@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -310,6 +310,176 @@ describe("remote arguments", () => {
     const result = await runRaw(empty, "reconnect", "--config", path.join(dir, "missing.yaml"));
     expect(result.code).toBe(2);
     expect(result.stderr).toContain("config file not found");
+  });
+});
+
+describe("defaultRemote", () => {
+  const setDefaultRemote = (name: string) =>
+    appendFileSync(path.join(dir, "slots.yaml"), `defaultRemote: ${name}\n`);
+
+  it("routes 'up' to defaultRemote when neither --remote nor --local is passed", async () => {
+    setDefaultRemote("ghost");
+
+    const result = await run("up", "task", "--branch", "feat/x");
+
+    // without routing this would fail locally on the clone, not on remote lookup
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("unknown remote 'ghost'");
+  });
+
+  it("reaches ssh for 'up' on a registered defaultRemote", async () => {
+    setDefaultRemote("box");
+    const fakeSlotsDir = path.join(dir, "fake-home", ".slots");
+    mkdirSync(fakeSlotsDir, { recursive: true });
+    writeFileSync(
+      path.join(fakeSlotsDir, "remotes.json"),
+      JSON.stringify({ box: { host: "box.lan", path: "/srv/app", bin: "/usr/bin/slots" } }),
+    );
+
+    // an empty PATH proves routing reached remoteDispatch without a real ssh
+    const result = await runRawWithEnv(
+      dir,
+      { PATH: "", Path: "" },
+      "up",
+      "task",
+      "--branch",
+      "feat/x",
+      "--config",
+      path.join(dir, "slots.yaml"),
+    );
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("ssh is not on PATH");
+  });
+
+  it("'up --local' runs locally and ignores defaultRemote", async () => {
+    setDefaultRemote("ghost");
+
+    const result = await run("up", "1", "--local");
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("'up' needs --branch");
+    expect(result.stderr).not.toContain("unknown remote");
+  });
+
+  it("rejects --local combined with --remote", async () => {
+    const result = await run("up", "1", "--local", "--remote", "box");
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("not both");
+  });
+
+  it("updates the local slot for plain 'up' inside a local slot folder even with defaultRemote", async () => {
+    setDefaultRemote("ghost");
+    const slot = path.join(dir, "slots", "cli", "1");
+    mkdirSync(slot, { recursive: true });
+    writeFileSync(
+      path.join(slot, "slot.json"),
+      JSON.stringify({
+        config: path.join(dir, "slots.yaml"),
+        repos: { api: { branch: "main" } },
+      }),
+    );
+
+    const result = await runIn(slot, "up");
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("'up' needs --branch");
+    expect(result.stderr).not.toContain("unknown remote");
+  });
+
+  it("'up --remote' overrides defaultRemote", async () => {
+    setDefaultRemote("ghost");
+    const fakeSlotsDir = path.join(dir, "fake-home", ".slots");
+    mkdirSync(fakeSlotsDir, { recursive: true });
+    writeFileSync(
+      path.join(fakeSlotsDir, "remotes.json"),
+      JSON.stringify({ box: { host: "box.lan", path: "/srv/app", bin: "/usr/bin/slots" } }),
+    );
+
+    const result = await runRawWithEnv(
+      dir,
+      { PATH: "", Path: "" },
+      "up",
+      "task",
+      "--remote",
+      "box",
+      "--branch",
+      "feat/x",
+      "--config",
+      path.join(dir, "slots.yaml"),
+    );
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("ssh is not on PATH");
+    expect(result.stderr).not.toContain("unknown remote");
+  });
+});
+
+describe("remote bootstrap arguments", () => {
+  it("needs <name> <ssh-host> <remote-path>", async () => {
+    const result = await runRaw(undefined, "remote", "bootstrap", "box", "host.only");
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("needs <name> <ssh-host> <remote-path>");
+  });
+
+  it("rejects --bin and --config", async () => {
+    const withBin = await runRaw(undefined, "remote", "bootstrap", "box", "h", "/p", "--bin", "/b");
+    expect(withBin.code).toBe(2);
+    expect(withBin.stderr).toContain("'remote bootstrap' does not take --bin");
+
+    // run() adds --config, which bootstrap refuses
+    const withConfig = await run("remote", "bootstrap", "box", "h", "/p");
+    expect(withConfig.code).toBe(2);
+    expect(withConfig.stderr).toContain("'remote bootstrap' does not take --config");
+  });
+
+  it.each([
+    ["remote", "add", "box", "h", "/p", "--tarball", "f.tgz"],
+    ["remote", "add", "box", "h", "/p", "--init"],
+    ["remote", "ls", "--tarball", "f.tgz"],
+    ["remote", "ls", "--init"],
+    ["remote", "rm", "box", "--tarball", "f.tgz"],
+    ["remote", "check", "box", "--init"],
+  ])("rejects bootstrap-only flags on '%s %s'", async (...args: string[]) => {
+    const result = await runRaw(undefined, ...args);
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("only 'remote bootstrap' takes --tarball and --init");
+  });
+
+  it("rejects a missing --tarball file before any ssh call", async () => {
+    const result = await runRaw(
+      undefined,
+      "remote",
+      "bootstrap",
+      "box",
+      "h",
+      "/p",
+      "--json",
+      "--tarball",
+      path.join(dir, "missing.tgz"),
+    );
+
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, code: "usage" });
+    expect(result.stdout).toContain("file not found");
+  });
+
+  it("reaches ssh once arguments and flags validate", async () => {
+    const result = await runRawWithEnv(
+      undefined,
+      { PATH: "", Path: "" },
+      "remote",
+      "bootstrap",
+      "box",
+      "h",
+      "/p",
+    );
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("ssh is not on PATH");
   });
 });
 

@@ -404,7 +404,9 @@ export async function seedFromSnapshot(
             service,
             "sh",
             "-ec",
-            `${pgIdentity} pg_isready --username="$PGUSER" --dbname="$db" --timeout=1`,
+            // Official Postgres images start a temporary Unix-socket-only server during initdb
+            // before restarting on TCP, so probe 127.0.0.1 to wait for the real server.
+            `${pgIdentity} pg_isready -h 127.0.0.1 --username="$PGUSER" --dbname="$db" --timeout=1`,
           ],
           config,
         ),
