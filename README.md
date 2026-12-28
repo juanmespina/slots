@@ -7,14 +7,16 @@ Each copy, called a slot, gets:
 - its own `git clone --local` of every repo, on its own branch (or an existing worktree you point it to),
 - its own Compose project: containers, volumes, network, and host ports shifted by a fixed step.
 
-Slot 1 can run `feature/login` on port 3100 while slot 2 runs `fix/cart` on port 3200, with separate databases. Your original checkouts and compose file are never changed.
+Slot `login` can run `feature/login` on port 3100 while slot `cart` runs `fix/cart` on port 3200, with separate databases. Your original checkouts and compose file are never changed.
 
 ```console
-$ slots up 1 --branch feature/login
-$ slots up 2 --branch fix/cart
+$ slots up login --branch feature/login
+$ slots up cart --branch fix/cart
 $ slots ls
-$ slots down 1
+$ slots down login
 ```
+
+Task names pick the lowest free slot number and save that name as an alias; numeric slots (`slots up 1`) still work for scripts.
 
 ## Requirements
 
@@ -45,16 +47,16 @@ Homebrew and Scoop manifests are attached to each GitHub Release — see [packag
 2. Start a slot:
 
    ```sh
-   slots up 1 --branch feature/login
+   slots up login --branch feature/login
    ```
 
-   `slots` prints the clone folders and the ports. Open a clone in your editor and work there like in any checkout.
+   `slots` picks the lowest free slot, saves `login` as its alias, and prints the clone folders and ports. Open a clone in your editor and work there like in any checkout.
 
 3. Push the work and remove the slot:
 
    ```sh
-   slots push 1
-   slots down 1
+   slots push login
+   slots down login
    ```
 
    `down` refuses when a clone has uncommitted changes or unpushed commits. Use `--force` to skip that check.
@@ -63,25 +65,25 @@ Runnable examples: [`examples/single-repo`](examples/single-repo) (one repo, API
 
 ## Commands
 
-| Command                                                                          | What it does                                                                                                  |
-| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `slots init [--compose <file>] [--force]`                                        | Inspect the compose setup and write a starting `slots.yaml`                                                   |
-| `slots up <n \| task> [--branch <b>] [--worktree <repo>=<path>]... [service...]` | Create or update a slot, then start it; a task name picks the lowest free slot                                |
-| `slots stop <n \| alias>`                                                        | Stop the containers; keep data and clones                                                                     |
-| `slots start <n \| alias>`                                                       | Start the stopped containers again                                                                            |
-| `slots down <n \| alias> [--force]`                                              | Remove containers, volumes and clones                                                                         |
-| `slots ls [--json]`                                                              | List slots with state, branches, folders, ports and live RAM                                                  |
-| `slots context [n \| alias] [--json]`                                            | Show folders, service addresses, logs command and repo commands for a slot                                    |
-| `slots logs [n \| alias] [service] [--tail <n>] [--follow]`                      | Print a slot's logs (one shot, `--tail 100` by default)                                                       |
-| `slots exec [n \| alias] <service> -- <cmd...>`                                  | Run a command inside a service (auto `-T` without a terminal)                                                 |
-| `slots push <n \| alias>`                                                        | `git push -u origin <branch>` in every repo of the slot                                                       |
-| `slots watch <n \| alias>`                                                       | Run `docker compose watch` for the slot                                                                       |
-| `slots snapshot [name]` / `slots snapshot ls` / `slots snapshot rm <name>`       | Capture the main stack's databases and volumes, list and remove snapshots                                     |
-| `slots reset <n \| alias> [--snapshot <name>] [--hooks] [service...]`            | Restore a slot's databases from a snapshot                                                                    |
-| `slots focus <n \| alias>`/`slots focus --off`                                   | Bind the slot's original ports on the host (fixed-port logins)                                                |
-| `slots remote add/bootstrap/ls/rm/check`                                         | Manage SSH remotes that run slots themselves (`~/.slots/remotes.json`); `bootstrap` also installs slots there |
-| `slots reconnect [n \| alias] [--remote <name>]`                                 | Reopen dead ssh tunnels to remote slots                                                                       |
-| `slots doctor [--json]`                                                          | Check the prerequisites and RAM/disk headroom                                                                 |
+| Command                                                                                    | What it does                                                                                                  |
+| ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `slots init [--compose <file>] [--force]`                                                  | Inspect the compose setup and write a starting `slots.yaml`                                                   |
+| `slots up <n \| task> [--branch <b>] [--worktree <repo>=<path>]... [--local] [service...]` | Create or update a slot, then start it; a task name picks the lowest free slot                                |
+| `slots stop <n \| alias>`                                                                  | Stop the containers; keep data and clones                                                                     |
+| `slots start <n \| alias>`                                                                 | Start the stopped containers again                                                                            |
+| `slots down <n \| alias> [--force]`                                                        | Remove containers, volumes and clones                                                                         |
+| `slots ls [--json]`                                                                        | List slots with state, branches, folders, ports and live RAM                                                  |
+| `slots context [n \| alias] [--json]`                                                      | Show folders, service addresses, logs command and repo commands for a slot                                    |
+| `slots logs [n \| alias] [service] [--tail <n>] [--follow]`                                | Print a slot's logs (one shot, `--tail 100` by default)                                                       |
+| `slots exec [n \| alias] <service> -- <cmd...>`                                            | Run a command inside a service (auto `-T` without a terminal)                                                 |
+| `slots push <n \| alias>`                                                                  | `git push -u origin <branch>` in every repo of the slot                                                       |
+| `slots watch <n \| alias>`                                                                 | Run `docker compose watch` for the slot                                                                       |
+| `slots snapshot [name]` / `slots snapshot ls` / `slots snapshot rm <name>`                 | Capture the main stack's databases and volumes, list and remove snapshots                                     |
+| `slots reset <n \| alias> [--snapshot <name>] [--hooks] [service...]`                      | Restore a slot's databases from a snapshot                                                                    |
+| `slots focus <n \| alias>`/`slots focus --off`                                             | Bind the slot's original ports on the host (fixed-port logins)                                                |
+| `slots remote add/bootstrap/ls/rm/check`                                                   | Manage SSH remotes that run slots themselves (`~/.slots/remotes.json`); `bootstrap` also installs slots there |
+| `slots reconnect [n \| alias] [--remote <name>]`                                           | Reopen dead ssh tunnels to remote slots                                                                       |
+| `slots doctor [--json]`                                                                    | Check the prerequisites and RAM/disk headroom                                                                 |
 
 All commands except `doctor` take `--config <file>` (default `./slots.yaml`; for `init` it is the file to write). Every slot argument also takes the alias `up <task>` recorded, and inside a slot clone or worktree the slot argument can be dropped entirely — the registry (`~/.slots/registry.json`) tells the command which slot the folder belongs to, even with a custom `slotsDir`.
 
@@ -106,58 +108,109 @@ Remotes are stored in `~/.slots/remotes.json`; a `remotes:` map in `slots.yaml` 
 
 ## Configuration
 
-Full `slots.yaml` with every key:
+Only `name` and `repos` are required. Run `slots init` to generate a starter file from your existing Compose setup.
+
+### Minimal `slots.yaml`
 
 ```yaml
 name: shop # Compose project prefix (lowercase)
-compose: ./docker-compose.yml # one file, or a list merged in order like -f;
-# omit it and the first compose.yaml/.yml or docker-compose.yml/.yaml is used
-# plus the first *.override.yml/.yaml found, like `docker compose` without -f
-profiles: [] # Compose profiles, passed as --profile to every compose call
-envFile: [] # one file or a list, passed as --env-file to every compose call
-waitTimeout: 120s # how long `up`/`start` wait for healthy services (units s/m/h)
-rewriteComposePorts: false # also rewrite host-facing ports in service environment
-# (not wildcard listen addresses like 0.0.0.0, and never env.set/services.<name>.env values)
-maxSlots: 3
-portStep: 100 # slot N publishes port + N * portStep (3800 -> 4000 in slot 2)
-slotsDir: ~/.slots # clones and generated files; keep it outside synced folders
-memory: 2g # memory cap for every container of the slot
 repos:
   - name: api
     path: ./shop-api # main checkout; only read
-    branchFrom: develop # start point when the slot branch does not exist
-    env:
-      copy: [.env] # gitignored files copied from the main checkout when missing
-      set: # KEY=value lines written into <repo>/.env on every `up`
-        CORS_ORIGIN: "http://localhost:{port:3000}"
-    commands: # shown by `slots context`, never run
-      test: pnpm test
-      dev: pnpm dev
-hooks:
-  onUp: [] # host shell commands, run after the containers are healthy
-  onDown: [] # host shell commands, run before `compose down`
-services:
-  worker:
-    wait: false # do not wait for this service's healthcheck
-    memory: 4g # override the slot-wide cap
-    env: # environment values set on the service; {slot}/{port:N}/{dir:repo} work
-      APP_URL: "http://localhost:{port:3000}"
-volumes:
-  copy: [] # named volumes to seed from the main stack, or true for all
-  from: # project to copy volumes from; default: the compose project name
-snapshots:
-  source: db # service to treat as Postgres when its image is not postgres:*
-  engine: postgres # required together with source; only postgres is supported
-  seedOnUp: false # `up` restores the `default` snapshot into each unseeded
-  # Postgres service container and skips volumes.copy
-remotes: # project remotes; shadows ~/.slots/remotes.json on a name clash
-  dev: { host: dev@192.168.1.20, path: ~/work/shop } # ssh target + remote project folder
-  # bin: /path/to/slots  # only when the remote ssh PATH cannot find `slots`
-defaultRemote: dev # `slots up` targets this remote unless --remote or --local is
-# given; it may name a remote that only exists in ~/.slots/remotes.json
 ```
 
-Templates in `env.set` and hooks:
+### Keys by purpose
+
+#### Core
+
+| Key                  | Default       | What it controls                                                                                                                             |
+| -------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`               | _(required)_  | Lowercase Compose project prefix (`<name>-slot<N>`)                                                                                          |
+| `repos`              | _(required)_  | List of `{ name, path, branchFrom, env, commands }` entries (at least one)                                                                   |
+| `repos[].path`       | _(required)_  | Main checkout path; read-only source for clones and `env.copy`                                                                               |
+| `repos[].branchFrom` | `develop`     | Start branch when the slot branch does not exist (`slots init` detects the repo's default branch)                                            |
+| `repos[].env.copy`   | `[]`          | Gitignored files copied from the main checkout when missing                                                                                  |
+| `repos[].env.set`    | `{}`          | `KEY: value` lines written into `<repo>/.env` (or Compose `environment` in worktree mode)                                                    |
+| `repos[].commands`   | `{}`          | Helpful commands shown by `slots context` (never executed)                                                                                   |
+| `compose`            | auto-detected | One file or ordered `-f` list; defaults to first base (`compose.yaml`/`.yml`, `docker-compose.yml`/`.yaml`) + first `*.override.yml`/`.yaml` |
+| `portStep`           | `100`         | Slot `N` publishes `port + N * portStep` (`3800` -> `4000` in slot 2)                                                                        |
+| `maxSlots`           | `3`           | Maximum concurrent slots (`1`–`99`)                                                                                                          |
+| `slotsDir`           | `~/.slots`    | Where clones and generated Compose files live; keep it outside synced folders                                                                |
+
+#### Compose and runtime
+
+| Key                     | Default  | What it controls                                                                                             |
+| ----------------------- | -------- | ------------------------------------------------------------------------------------------------------------ |
+| `profiles`              | `[]`     | Compose profiles passed as `--profile` on every Compose call                                                 |
+| `envFile`               | `[]`     | One file or a list passed as `--env-file` to Compose                                                         |
+| `waitTimeout`           | `120s`   | Max wait for healthy services on `up` / `start` (units: `s`, `m`, `h`)                                       |
+| `memory`                | _(none)_ | Memory cap applied to every container in the slot (for example `2g`, `512m`)                                 |
+| `rewriteComposePorts`   | `false`  | Rewrite host-facing ports in Compose `service.environment` (never wildcard binds or explicit `env.set` keys) |
+| `services.<name>`       | `{}`     | Per-service overrides: `wait: false` (skip health wait), `memory`, and `env` (`KEY: value` templates)        |
+| `hooks.onUp` / `onDown` | `[]`     | Host shell commands run after healthy `up` / before `compose down`                                           |
+
+#### Data seeding
+
+| Key                  | Default  | What it controls                                                                                             |
+| -------------------- | -------- | ------------------------------------------------------------------------------------------------------------ |
+| `snapshots.seedOnUp` | `false`  | Restore the `default` snapshot into each unseeded Postgres service on `up` (skips `volumes.copy`)            |
+| `snapshots.source`   | _(none)_ | Service name to treat as Postgres when its image is not `postgres:*` (requires `snapshots.engine: postgres`) |
+| `snapshots.engine`   | _(none)_ | Explicit snapshot engine (`postgres` only; paired with `snapshots.source`)                                   |
+| `volumes.copy`       | `[]`     | Legacy seeding: named volumes to copy from the main stack, or `true` for all                                 |
+| `volumes.from`       | _(auto)_ | Project name to copy volumes from (defaults to the Compose project name)                                     |
+
+#### Remote SSH
+
+| Key             | Default  | What it controls                                                                                                        |
+| --------------- | -------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `remotes`       | `{}`     | Named `{ host, path, bin? }` SSH remotes; shadows `~/.slots/remotes.json` on a name clash                               |
+| `defaultRemote` | _(none)_ | Remote name that `slots up` targets unless `--remote` or `--local` is passed (may live only in `~/.slots/remotes.json`) |
+
+### Common recipes
+
+**1. Rewrite `.env` URLs for shifted ports**
+
+```yaml
+name: shop
+repos:
+  - name: api
+    path: ./shop-api
+    branchFrom: main
+    env:
+      copy: [.env]
+      set:
+        CORS_ORIGIN: "http://localhost:{port:3000}"
+```
+
+**2. Seed Postgres from a snapshot and run migrations**
+
+Official `postgres:*` images are auto-detected — no `source` or `engine` needed:
+
+```yaml
+name: shop
+repos:
+  - name: api
+    path: ./shop-api
+snapshots:
+  seedOnUp: true
+hooks:
+  onUp:
+    - docker compose -p shop-slot{slot} exec -T api pnpm db:migrate
+```
+
+**3. Offload `slots up` to a remote machine over SSH**
+
+```yaml
+name: shop
+repos:
+  - name: api
+    path: ./shop-api
+remotes:
+  dev: { host: dev@192.168.1.20, path: ~/work/shop }
+defaultRemote: dev # plain `slots up` runs on dev; pass --local to stay local
+```
+
+Templates in `env.set`, `services.<name>.env`, and hooks:
 
 | Template      | Value                                                     |
 | ------------- | --------------------------------------------------------- |
